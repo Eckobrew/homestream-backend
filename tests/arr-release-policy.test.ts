@@ -58,6 +58,27 @@ test('TV packs use covered runtime and unknown-size packs are not capped as indi
   assert.equal(rankArrReleases([single], tvPolicy, 45)[0].guid, 'single');
 });
 
+test('space-saving profiles prioritize 1080p and highest seeders within limits, breaking ties by size', () => {
+  const compactPolicy: ArrReleasePolicy = { minimumFormatScore: 0, preferSmallReleases: true,
+    qualities: new Map([
+      ['id:3', { rank: 1, min: 0, preferred: 100, max: 200 }],
+      ['id:19', { rank: 2, min: 0, preferred: 100, max: 200 }],
+    ]) };
+  const pack = (id: string, gib: number, seeders: number) => release(id, 1, {
+    title: 'Fallout.S01.1080p.WEB-DL', size: gib * 1024 * MiB, seeders,
+  });
+  const large = pack('47GiB', 47, 2000);
+  const medium = pack('10GiB', 10, 100);
+  const small = pack('7GiB', 7, 5);
+  const uhd = { ...pack('uhd', 30, 500), quality: { quality: { id: 19, resolution: 2160 } } };
+  assert.deepEqual(rankArrReleases([large, medium, small, uhd], compactPolicy, 60, () => 8)
+    .map(r => r.guid), ['47GiB', '10GiB', '7GiB', 'uhd']);
+  const single = release('single', 1, { size: 1.5 * 1024 * MiB, seeders: 100 });
+  assert.equal(rankArrReleases([single, medium], compactPolicy, 60, r => r.guid === 'single' ? 1 : 8)[0].guid, '10GiB');
+  assert.equal(rankArrReleases([{ ...large, rejected: true }, medium], compactPolicy, 60, () => 8)[0].guid, '10GiB');
+  assert.equal(rankArrReleases([large, small], { ...compactPolicy, preferSmallReleases: false }, 60, () => 8)[0].guid, '47GiB');
+});
+
 test('movie and TV selectors never choose rejected results and pick 1080p highest-seeder releases', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'homestream-arr-policy-')); process.env.DATA_DIR = directory;
   try {
@@ -98,7 +119,7 @@ test('live-shaped profile groups and quality definitions load once and enforce c
     assert.equal(request.headers['x-api-key'], 'fixture-secret');
     response.setHeader('content-type', 'application/json');
     response.end(JSON.stringify(request.url?.includes('qualityprofile') ? {
-      minFormatScore: 0, items: [
+      name: request.url?.endsWith('/9') ? 'HomeStream Space-Efficient HD' : request.url?.endsWith('/10') ? 'Space Saving' : 'Standard', minFormatScore: 0, items: [
         { id: 1001, allowed: true, items: [{ allowed: true, quality: { id: 5, name: 'WEBDL-720p' } }] },
         { id: 1002, allowed: true, items: [{ allowed: true, quality: { id: 3, name: 'WEBDL-1080p' } }] },
         { id: 1003, allowed: true, items: [{ allowed: true, quality: { id: 19, name: 'WEBDL-2160p' } }] },
@@ -118,6 +139,12 @@ test('live-shaped profile groups and quality definitions load once and enforce c
     assert.equal(loaded.qualities.get('id:5')!.rank, 0);
     assert.equal(await loadArrReleasePolicy(url, 'fixture-secret', 8), loaded);
     assert.equal(calls, 2);
+    assert.equal(loaded.preferSmallReleases, false);
+    const compact = await loadArrReleasePolicy(url, 'fixture-secret', 9);
+    assert.equal(compact?.preferSmallReleases, true);
+    assert.equal((await loadArrReleasePolicy(url, 'fixture-secret', 10))?.preferSmallReleases, true);
+    assert.equal(rankArrReleases([release('large', 40, { seeders: 999 }), release('small', 10)], compact, 120)[0].guid, 'large');
+    assert.equal(rankArrReleases([release('large', 40, { seeders: 10 }), release('small', 10, { seeders: 10 })], compact, 120)[0].guid, 'small');
     const uhd = release('uhd', 40, { seeders: 2000, title: 'Fixture.2026.2160p.WEB-DL', quality: { quality: { id: 19, name: 'WEBDL-2160p', resolution: 2160 } } });
     assert.equal(rankArrReleases([uhd, release('oversized', 50, { seeders: 1500 }), release('large', 40, { seeders: 999 }), release('target', 21)], loaded, 120)[0].guid, 'large');
     assert.equal(rankArrReleases([release('large', 40, { seeders: 10 }), release('target', 21, { seeders: 10 })], loaded, 120)[0].guid, 'target');
