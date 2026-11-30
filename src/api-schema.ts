@@ -117,6 +117,10 @@ add('sessions','GET',object({localNetwork:boolean,sessions:list(),tvDevices:list
 add('sessions/heartbeat','POST',object({localNetwork:boolean,recorded:boolean,session:object()}),{},object({deviceId:text,deviceName:text,deviceType:text,mediaId:text,mediaType:text,title:text,subtitle:text,artworkUrl:text,isPlaying:boolean,positionMs:integer,durationMs:integer,canSeek:boolean,canSkipNext:boolean,canSkipPrev:boolean,isStopped:boolean},['deviceId']));
 add('sessions/command','POST',object({ok:boolean,command:object()}),{},object({targetDeviceId:text,type:text,positionMs:integer,deltaMs:integer},['targetDeviceId','type']));
 add('sessions/commands','GET',object(),{deviceId:text},undefined,{requiredQuery:['deviceId'],binary:true});
+add('cast-bridge/devices','GET',object({devices:list()}));
+add('cast-bridge/status','GET',object(),{deviceId:text});
+add('cast-bridge/load','POST',object(),{},object({deviceId:text,mediaUrl:text,contentType:text,title:text,subtitle:text,artworkUrl:text,startPositionSeconds:{type:'number',minimum:0}},['deviceId','mediaUrl']));
+add('cast-bridge/control','POST',object(),{},object({deviceId:text,action:text,positionSeconds:{type:'number',minimum:0},volume:{type:'number',minimum:0,maximum:1},muted:boolean},['deviceId','action']));
 add('watchlist','GET',object({items:list()}));
 add('watchlist','POST',object({success:boolean,item:object(),items:list()}),{},object({itemId:id,title:text,type:text,posterUrl:text,year:integer},['itemId','title']));
 add('watchlist','DELETE',object({success:boolean,items:list()}),{itemId:id},undefined,{requiredQuery:['itemId']});
