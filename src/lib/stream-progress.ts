@@ -110,13 +110,32 @@ export async function saveCatalogStreamProgress(profileId: string, itemId: strin
   saveStreamProgress(pid, itemId, positionTicks);
   if (positionTicks <= 0 || !isCatalogStreamId(itemId)) return;
   db.prepare('UPDATE stream_progress SET updated_at=? WHERE profile_id=? AND item_id=?').run(recordedAt, pid, itemId);
-  const existing = db.prepare('SELECT item_id FROM stream_resume_metadata WHERE profile_id=? AND item_id=?').get(pid, itemId);
-  if (existing) { db.prepare('UPDATE stream_resume_metadata SET hidden=0 WHERE profile_id=? AND item_id=?').run(pid, itemId); return; }
+  const existing = db.prepare('SELECT metadata_json FROM stream_resume_metadata WHERE profile_id=? AND item_id=?').get(pid, itemId) as { metadata_json?: string } | undefined;
+  const existingParsed = existing?.metadata_json ? (() => { try { return JSON.parse(existing.metadata_json); } catch { return null; } })() : null;
+  if (existingParsed?.id) { db.prepare('UPDATE stream_resume_metadata SET hidden=0 WHERE profile_id=? AND item_id=?').run(pid, itemId); return; }
   const item = await catalogStreamItem(itemId);
   if (!item) return; // Progress is already saved even if catalog lookup is temporarily unavailable.
   const ticks = item.totalDurationTicks || (item.durationMinutes || 0) * 60 * 10000000;
-  db.prepare('INSERT OR IGNORE INTO stream_resume_metadata(profile_id,item_id,metadata_json,duration_ticks) VALUES(?,?,?,?)')
+  db.prepare(`INSERT INTO stream_resume_metadata(profile_id,item_id,metadata_json,duration_ticks,hidden) VALUES(?,?,?,?,0)
+    ON CONFLICT(profile_id,item_id) DO UPDATE SET metadata_json=excluded.metadata_json, duration_ticks=excluded.duration_ticks, hidden=0`)
     .run(pid, itemId, JSON.stringify(item), ticks);
+}
+
+/** Record a completed catalog title/episode for watched state without adding it to Continue Watching. */
+export function saveCompletedCatalogProgress(profileId: string, itemId: string, durationTicks: number, recordedAt = Date.now()): boolean {
+  const pid = (profileId || 'default').trim() || 'default';
+  if (!isCatalogStreamId(itemId)) return false;
+  const ticks = Math.max(60 * 10_000_000, Math.floor(durationTicks || 0));
+  const db = resumeTable();
+  const previous = db.prepare('SELECT updated_at FROM stream_progress WHERE profile_id=? AND item_id=?').get(pid, itemId) as { updated_at: number } | undefined;
+  if (previous && previous.updated_at >= recordedAt) return false;
+  db.prepare(`INSERT INTO stream_progress (profile_id, item_id, position_ticks, updated_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(profile_id, item_id) DO UPDATE SET position_ticks=excluded.position_ticks, updated_at=excluded.updated_at`)
+    .run(pid, itemId, ticks, recordedAt);
+  db.prepare(`INSERT INTO stream_resume_metadata(profile_id,item_id,metadata_json,duration_ticks,hidden) VALUES(?,?,'{}',?,1)
+    ON CONFLICT(profile_id,item_id) DO UPDATE SET duration_ticks=MAX(duration_ticks,excluded.duration_ticks), hidden=1`)
+    .run(pid, itemId, ticks);
+  return true;
 }
 
 export function streamResumeAction(profileId: string, itemId: string, action: 'startOver' | 'hideContinueWatching'): void {
@@ -125,21 +144,27 @@ export function streamResumeAction(profileId: string, itemId: string, action: 's
   else db.prepare('UPDATE stream_resume_metadata SET hidden=1 WHERE profile_id=? AND item_id=?').run(profileId, itemId);
 }
 
-export async function getStreamResumeItems(profileId = 'default', limit = 15): Promise<MediaItem[]> {
+export async function getStreamResumeItems(profileId = 'default', limit = 15, hydrateMissing = true): Promise<MediaItem[]> {
   const db = resumeTable();
   const rows = db.prepare(`SELECT p.item_id,p.position_ticks,p.updated_at,m.metadata_json,m.duration_ticks,m.hidden
     FROM stream_progress p LEFT JOIN stream_resume_metadata m USING(profile_id,item_id)
-    WHERE p.profile_id=? AND p.position_ticks>0 ORDER BY p.updated_at DESC LIMIT ?`).all(profileId, limit * 2) as Array<{
+    WHERE p.profile_id=? AND p.position_ticks>0
+      AND COALESCE(m.hidden,0)=0
+      AND (COALESCE(m.duration_ticks,0)<=0 OR p.position_ticks < m.duration_ticks * 0.95)
+    ORDER BY p.updated_at DESC LIMIT ?`).all(profileId, limit * 2) as Array<{
       item_id: string; position_ticks: number; updated_at: number; metadata_json?: string; duration_ticks?: number; hidden?: number;
     }>;
   const result: MediaItem[] = [];
   for (const row of rows) {
     if (!isCatalogStreamId(row.item_id) || row.hidden) continue;
-    let item: MediaItem | null = row.metadata_json ? JSON.parse(row.metadata_json) : null;
+    const parsed = row.metadata_json ? (() => { try { return JSON.parse(row.metadata_json); } catch { return null; } })() : null;
+    let item: MediaItem | null = parsed?.id ? parsed as MediaItem : null;
+    if (!item && !hydrateMissing) continue;
     if (!item) {
       await saveCatalogStreamProgress(profileId, row.item_id, row.position_ticks, row.updated_at);
       const saved = db.prepare('SELECT metadata_json FROM stream_resume_metadata WHERE profile_id=? AND item_id=?').get(profileId, row.item_id) as { metadata_json: string } | undefined;
-      item = saved ? JSON.parse(saved.metadata_json) : null;
+      const hydrated = saved?.metadata_json ? (() => { try { return JSON.parse(saved.metadata_json); } catch { return null; } })() : null;
+      item = hydrated?.id ? hydrated as MediaItem : null;
     }
     if (!item) continue;
     const duration = row.duration_ticks || item.totalDurationTicks || (item.durationMinutes || 0) * 60 * 10000000;
@@ -154,6 +179,7 @@ export async function getStreamResumeItems(profileId = 'default', limit = 15): P
 export async function getCatalogStreamDetails(profileId: string, itemId: string): Promise<MediaItem | null> {
   const db = resumeTable();
   const row = db.prepare('SELECT metadata_json FROM stream_resume_metadata WHERE profile_id=? AND item_id=?').get(profileId, itemId) as { metadata_json: string } | undefined;
-  const item = row ? JSON.parse(row.metadata_json) as MediaItem : await catalogStreamItem(itemId);
+  const parsed = row?.metadata_json ? (() => { try { return JSON.parse(row.metadata_json); } catch { return null; } })() : null;
+  const item = parsed?.id ? parsed as MediaItem : await catalogStreamItem(itemId);
   return item ? { ...item, ...catalogRequestState(item.type === 'Movie' ? 'movie' : 'tv', Number(item.tmdbId)), playbackPositionTicks: getStreamProgress(profileId, itemId) } : null;
 }

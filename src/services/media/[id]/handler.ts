@@ -120,6 +120,20 @@ async function handleGET(
           return item;
         };
 
+        const applyProgress = (
+          entry: { playbackPositionTicks?: number; totalDurationTicks?: number; durationMinutes?: number; progressPercent?: number; played?: boolean },
+          ticks: number
+        ) => {
+          const duration = entry.totalDurationTicks || (entry.durationMinutes || 0) * 60 * 10_000_000;
+          if (duration > 0 && !entry.totalDurationTicks) entry.totalDurationTicks = duration;
+          if (!entry.playbackPositionTicks && ticks > 0) entry.playbackPositionTicks = ticks;
+          if (duration > 0 && ticks > 0) {
+            const pct = Math.min(100, Math.max(1, Math.round((ticks / duration) * 100)));
+            if (!entry.progressPercent) entry.progressPercent = pct;
+            if (ticks >= duration * 0.95) entry.played = true;
+          }
+        };
+
         const hydrateStreamProgress = (target: MediaItem): MediaItem => {
           const ids = [target.id];
           for (const season of target.seasons || []) {
@@ -128,13 +142,13 @@ async function handleGET(
             }
           }
           const progressMap = getStreamProgressMap(effectiveProfile, ids);
-          if (!target.playbackPositionTicks && progressMap.has(target.id)) {
-            target.playbackPositionTicks = progressMap.get(target.id);
+          if (progressMap.has(target.id)) {
+            applyProgress(target, progressMap.get(target.id)!);
           }
           for (const season of target.seasons || []) {
             for (const ep of season.episodes || []) {
-              if (!ep.playbackPositionTicks && ep.id && progressMap.has(ep.id)) {
-                ep.playbackPositionTicks = progressMap.get(ep.id);
+              if (ep.id && progressMap.has(ep.id)) {
+                applyProgress(ep, progressMap.get(ep.id)!);
               }
             }
           }
