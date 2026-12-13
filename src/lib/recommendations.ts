@@ -1,7 +1,20 @@
+import { enrichCandidates } from './recommendation-enrichment';
+import { semanticShadowScores, semanticSupport } from './recommendation-semantic';
+import { rememberOnlineCandidates } from './recommendation-online-ranker';
+import { TraktSuggestions } from './trakt';
+import { getServerConfig } from './config';
+import { fuseCandidates, type CandidateList } from './recommendation-fusion';
+import { sourceWeights, rememberCandidateSources } from './recommendation-source-learning';
+import { cachedPlaybackAvailability, type PlaybackAvailability } from './playback-availability';
 import { TmdbClient } from './tmdb';
-import { stateDatabase } from '@/state/database';
-import { listNativeLibraryItems } from './native-media';
-import { MediaItem, MediaRowSection } from '@/types';
+import { readState, stateDatabase } from '@/state/database';
+import { listNativeLibraryItems, getNativeLibraryRevision } from './native-media';
+import { MediaItem, MediaRowSection, UserProfile } from '@/types';
+
+import { contentKey, recommendationSignals, learningRevision, historyCutoff, viewingContext, type RecommendationSignals } from './recommendation-signals';
+import { getWatchlist, type WatchlistItem } from './profile-features';
+import { buildKidsNarrowRows, buildNarrowRows, selectRecommendationRows, type RecommendationRow } from './recommendation-rows';
+import { isKids, type KidsRating } from './parental-store';
 
 const MOVIE_GENRE_NAME_TO_ID: Record<string, number> = {
   action: 28,
@@ -69,17 +82,27 @@ function stableHash(input: string): number {
 }
 
 function withTimeout<T>(promise: Promise<T>, fallback: T, ms = 2200): Promise<T> {
-  return Promise.race([
-    promise.catch(() => fallback),
-    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
-  ]);
+  if (process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND === '1') ms = Math.max(ms, 30000);
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    promise.then(value => { clearTimeout(timer); resolve(value); }, () => {
+      clearTimeout(timer); resolve(fallback);
+    });
+  });
 }
 
 export class SmartRecommendationEngine {
   private tmdb: TmdbClient;
+  private availability = new Map<string, PlaybackAvailability>();
 
   constructor(tmdb?: TmdbClient) {
     this.tmdb = tmdb || new TmdbClient();
+  }
+
+  private getWatchlistSignals(userId?: string): WatchlistItem[] {
+    if (!userId) return [];
+    const profile = readState<UserProfile[]>('profiles', []).find(p => p.id === userId || p.historyUserId === userId);
+    return getWatchlist(profile?.id || userId).slice(0, 12);
   }
 
   private getTopGenres(userId?: string, mediaFilter?: 'Movie' | 'Series'): string[] {
@@ -98,25 +121,26 @@ export class SmartRecommendationEngine {
           `SELECT m.genres_json, m.type, p.profile_id
            FROM native_watch_history p
            JOIN native_media_items m ON m.id = COALESCE(p.series_id, p.item_id)
-           ${mediaFilter ? 'WHERE m.type = ?' : ''}
-           ORDER BY ${userId ? 'CASE WHEN p.profile_id = ? THEN 0 ELSE 1 END, ' : ''}p.last_played_at DESC
+           WHERE p.profile_id = ? AND julianday(p.last_played_at) >= julianday(?, 'unixepoch') AND (p.played = 1 OR p.watch_seconds >= 120)
+           ${mediaFilter ? 'AND m.type = ?' : ''}
+           ORDER BY p.last_played_at DESC
            LIMIT 35`
         )
-        .all(...[...(mediaFilter ? [mediaFilter] : []), ...(userId ? [userId] : [])]) as Array<{
+        .all(userId || '', historyCutoff(userId || '') / 1000, ...(mediaFilter ? [mediaFilter] : [])) as Array<{
           genres_json?: string;
           type?: string;
           profile_id?: string;
         }>;
-      for (const row of rows) {
+      for (const [index, row] of rows.entries()) {
         const genres = JSON.parse(row.genres_json || '[]') as unknown;
         if (Array.isArray(genres)) {
-          const weight = userId && row.profile_id === userId ? 2 : 1;
+          const weight = 4 / (1 + index * 0.15);
           addGenres(genres.filter((g): g is string => typeof g === 'string'), weight);
         }
       }
     } catch {}
 
-    if (counts.size < 3) {
+    if (counts.size === 0) {
       const library = listNativeLibraryItems({ type: mediaFilter, limit: 40 });
       for (const item of library) {
         addGenres(item.genres || [], 1);
@@ -153,11 +177,12 @@ export class SmartRecommendationEngine {
           `SELECT COALESCE(p.series_id, p.item_id) AS seed_id, m.title, m.type, m.tmdb_id AS tmdbId
            FROM native_watch_history p
            JOIN native_media_items m ON m.id = COALESCE(p.series_id, p.item_id)
-           ${mediaFilter ? 'WHERE m.type = ?' : ''}
-           ORDER BY ${userId ? 'CASE WHEN p.profile_id = ? THEN 0 ELSE 1 END, ' : ''}p.last_played_at DESC
+           WHERE p.profile_id = ? AND julianday(p.last_played_at) >= julianday(?, 'unixepoch') AND (p.played = 1 OR p.watch_seconds >= 120)
+           ${mediaFilter ? 'AND m.type = ?' : ''}
+           ORDER BY p.last_played_at DESC
            LIMIT 20`
         )
-        .all(...[...(mediaFilter ? [mediaFilter] : []), ...(userId ? [userId] : [])]) as Array<{
+        .all(userId || '', historyCutoff(userId || '') / 1000, ...(mediaFilter ? [mediaFilter] : [])) as Array<{
           seed_id: string;
           title?: string;
           type?: string;
@@ -175,20 +200,6 @@ export class SmartRecommendationEngine {
       }
     } catch {}
 
-    if (rawSeeds.length < limit) {
-      const fallbackLib = listNativeLibraryItems({ type: mediaFilter, sort: 'rating', limit: 20 });
-      for (const item of fallbackLib) {
-        if (seenIds.has(item.id)) continue;
-        seenIds.add(item.id);
-        rawSeeds.push({
-          id: item.id,
-          title: item.title,
-          type: item.type === 'Series' ? 'Series' : 'Movie',
-          tmdbId: typeof item.tmdbId === 'number' && item.tmdbId > 0 ? item.tmdbId : undefined,
-        });
-        if (rawSeeds.length >= limit * 2) break;
-      }
-    }
 
     const resolved: Array<{ tmdbId: number; title: string; type: 'movie' | 'tv' }> = [];
     const needSearch = rawSeeds.filter((s) => !s.tmdbId).slice(0, limit);
@@ -201,7 +212,7 @@ export class SmartRecommendationEngine {
       const found = await Promise.all(
         needSearch.map(async (s) => {
           const matches = await withTimeout(this.tmdb.search(s.title), [], 1800);
-          const hit = matches.find((m) => typeof m.tmdbId === 'number' && m.tmdbId > 0);
+          const hit = matches.find((m) => m.type === s.type && typeof m.tmdbId === 'number' && m.tmdbId > 0);
           return hit?.tmdbId
             ? { tmdbId: hit.tmdbId, title: s.title, type: (hit.type === 'Series' ? 'tv' : 'movie') as 'movie' | 'tv' }
             : null;
@@ -221,9 +232,10 @@ export class SmartRecommendationEngine {
     byTitle: Map<string, MediaItem>;
     watchedTmdbKeys: Set<string>;
     watchedItemIds: Set<string>;
+    watchedItems: MediaItem[];
     libraryItems: MediaItem[];
   } {
-    const libraryItems = listNativeLibraryItems({ limit: 400 });
+    const libraryItems = listNativeLibraryItems({ limit: 5000 });
     const byTmdbKey = new Map<string, MediaItem>();
     const byTitle = new Map<string, MediaItem>();
     for (const item of libraryItems) {
@@ -233,25 +245,48 @@ export class SmartRecommendationEngine {
     }
     const watchedTmdbKeys = new Set<string>();
     const watchedItemIds = new Set<string>();
+    const watchedItems: MediaItem[] = [];
+    const seenWatched = new Set<string>();
+    const byId = new Map(libraryItems.map(item => [item.id, item]));
     try {
       const db = stateDatabase();
       const rows = db
         .prepare(
-          `SELECT COALESCE(p.series_id, p.item_id) AS item_id, m.type, m.tmdb_id AS tmdbId
+          `SELECT COALESCE(p.series_id, p.item_id) AS item_id, p.item_id AS watched_id, p.played, m.type, m.tmdb_id AS tmdbId
            FROM native_watch_history p
            JOIN native_media_items m ON m.id = COALESCE(p.series_id, p.item_id)
-           ${userId ? 'WHERE p.profile_id = ?' : ''}
+           WHERE p.profile_id = ? AND julianday(p.last_played_at) >= julianday(?, 'unixepoch') AND (p.played = 1 OR p.watch_seconds >= 120)
            ORDER BY p.last_played_at DESC
-           LIMIT 50`
+           LIMIT 5000`
         )
-        .all(...(userId ? [userId] : [])) as Array<{ item_id: string; type?: string; tmdbId?: number }>;
+        .all(userId || '', historyCutoff(userId || '') / 1000) as Array<{ item_id: string; watched_id: string; played: number; type?: string; tmdbId?: number }>;
+      const completedSeries = new Set((db.prepare(`SELECT e.series_id FROM native_media_episodes e
+        LEFT JOIN native_watch_history h ON h.item_id=e.id AND h.profile_id=?
+        WHERE EXISTS (SELECT 1 FROM native_media_files f WHERE f.episode_id=e.id)
+        GROUP BY e.series_id HAVING COUNT(*)>0 AND SUM(CASE WHEN h.played=1 THEN 1 ELSE 0 END)=COUNT(*)`)
+        .all(userId || '') as Array<{series_id:string}>).map(row => row.series_id));
       for (const row of rows) {
+        const libItem = byId.get(row.item_id);
+        if (libItem && !seenWatched.has(libItem.id)) {
+          seenWatched.add(libItem.id);
+          watchedItems.push(libItem);
+        }
+        if (row.type === 'Series' && !completedSeries.has(row.item_id) && !(row.watched_id === row.item_id && row.played)) continue;
         watchedItemIds.add(row.item_id);
         const kind = row.type === 'Series' ? 'tv' : 'movie';
         if (row.tmdbId) watchedTmdbKeys.add(`${kind}:${row.tmdbId}`);
       }
     } catch {}
-    return { byTmdbKey, byTitle, watchedTmdbKeys, watchedItemIds, libraryItems };
+    // Streamed movies share watched exclusions with library movies; series remain discoverable until completed.
+    for (const item of recommendationSignals(userId || 'default').recentItems) {
+      if (item.type === 'Movie' && item.tmdbId) watchedTmdbKeys.add(`movie:${item.tmdbId}`);
+      const wKey = item.tmdbId ? `${item.type}:${item.tmdbId}` : item.id;
+      if (!seenWatched.has(wKey)) {
+        seenWatched.add(wKey);
+        watchedItems.push(item);
+      }
+    }
+    return { byTmdbKey, byTitle, watchedTmdbKeys, watchedItemIds, watchedItems, libraryItems };
   }
 
   private rankAndMix(
@@ -259,11 +294,13 @@ export class SmartRecommendationEngine {
     preferredGenres: string[],
     ctx: ReturnType<SmartRecommendationEngine['getLibraryContext']>,
     salt: string,
-    limit = 20
+    limit = 40,
+    preserveOrder = false,
+    allowRewatches = false,
   ): MediaItem[] {
     const prefSet = new Set(preferredGenres.map((g) => g.toLowerCase().trim()));
-    // Rotate scoring jitter every 5 minutes so recommendation order stays dynamic across visits.
-    const timeBucket = Math.floor(Date.now() / (5 * 60 * 1000));
+    // Keep discovery stable throughout the day, with a small exploration component.
+    const timeBucket = Math.floor(Date.now() / (24 * 60 * 60 * 1000));
     const dedup = new Map<string, { item: MediaItem; score: number }>();
 
     for (let idx = 0; idx < candidates.length; idx++) {
@@ -276,7 +313,7 @@ export class SmartRecommendationEngine {
       const item = localMatch || raw;
 
       const canonicalKey = item.tmdbId ? `${kind}:tmdb:${item.tmdbId}` : `id:${item.id}`;
-      if (ctx.watchedItemIds.has(item.id) || (tmdbKey && ctx.watchedTmdbKeys.has(tmdbKey))) {
+      if (!allowRewatches && (ctx.watchedItemIds.has(item.id) || (tmdbKey && ctx.watchedTmdbKeys.has(tmdbKey)))) {
         continue;
       }
 
@@ -284,10 +321,13 @@ export class SmartRecommendationEngine {
         (acc, g) => acc + (prefSet.has(g.toLowerCase().trim()) ? 1 : 0),
         0
       );
-      const ratingScore = (item.communityRating || (item.matchPercentage ? item.matchPercentage / 10 : 6.5)) * 4;
+      const ratingScore = (item.communityRating || 6.5) * 4;
       const localBonus = localMatch ? 12 : 0;
-      const dynamicJitter = stableHash(`${salt}:${timeBucket}:${canonicalKey}`) * 14;
-      const score = genreHits * 10 + ratingScore + localBonus + dynamicJitter - idx * 0.15;
+      const dynamicJitter = stableHash(`${salt}:${timeBucket}:${canonicalKey}`) * 4;
+      let availability = this.availability.get(canonicalKey);
+      if (!availability) { availability = cachedPlaybackAvailability(item); this.availability.set(canonicalKey, availability); }
+      const readiness = availability.state === 'playable' ? 10 : availability.state === 'release_found' ? 3 : availability.state === 'unavailable' ? -25 : availability.state === 'temporary_failure' ? -15 : 0;
+      const score = preserveOrder ? -idx : genreHits * 10 + ratingScore + localBonus + readiness + dynamicJitter - idx * 0.15;
 
       const existing = dedup.get(canonicalKey);
       if (!existing || score > existing.score) {
@@ -302,144 +342,208 @@ export class SmartRecommendationEngine {
   }
 
   async getDynamicRecommendations(userId?: string): Promise<{
-    forYou: MediaItem[];
-    movies: MediaItem[];
-    tvShows: MediaItem[];
+    forYou: MediaItem[]; movies: MediaItem[]; tvShows: MediaItem[];
   }> {
-    const ctx = this.getLibraryContext(userId);
-    const allGenres = this.getTopGenres(userId);
-    const movieGenres = this.getTopGenres(userId, 'Movie');
-    const tvGenres = this.getTopGenres(userId, 'Series');
-
-    const localMovies = ctx.libraryItems.filter((i) => i.type === 'Movie');
-    const localSeries = ctx.libraryItems.filter((i) => i.type === 'Series');
-
-    if (!this.tmdb.isConfigured()) {
-      return {
-        movies: this.rankAndMix(localMovies, movieGenres.length ? movieGenres : allGenres, ctx, 'lib-movies', 20),
-        tvShows: this.rankAndMix(localSeries, tvGenres.length ? tvGenres : allGenres, ctx, 'lib-tv', 20),
-        forYou: this.rankAndMix([...localMovies, ...localSeries], allGenres, ctx, 'lib-all', 20),
-      };
-    }
-
-    try {
-      const [movieSeeds, tvSeeds] = await Promise.all([
-        this.getRecentSeeds(userId, 'Movie', 3),
-        this.getRecentSeeds(userId, 'Series', 3),
-      ]);
-
-      const movieGenreIds = this.mapGenreIds(movieGenres.length ? movieGenres : allGenres, 'movie');
-      const tvGenreIds = this.mapGenreIds(tvGenres.length ? tvGenres : allGenres, 'tv');
-      const timeSlot = Math.floor(Date.now() / (15 * 60 * 1000));
-      const movieDiscoverPage = (timeSlot % 3) + 1;
-      const tvDiscoverPage = ((timeSlot + 1) % 3) + 1;
-
-      const [
-        seedMovieRecs,
-        seedTvRecs,
-        discoverMoviesP1,
-        discoverMoviesRotated,
-        discoverTvP1,
-        discoverTvRotated,
-      ] = await Promise.all([
-        Promise.all(movieSeeds.map((s) => withTimeout(this.tmdb.getRecommendations(s.tmdbId, 'movie'), []))),
-        Promise.all(tvSeeds.map((s) => withTimeout(this.tmdb.getRecommendations(s.tmdbId, 'tv'), []))),
-        withTimeout(
-          this.tmdb.discover({
-            type: 'movie',
-            withGenres: movieGenreIds.slice(0, 2),
-            voteAverageGte: 6.8,
-            voteCountGte: 150,
-            sortBy: 'popularity.desc',
-            page: 1,
-          }),
-          []
-        ),
-        withTimeout(
-          this.tmdb.discover({
-            type: 'movie',
-            withGenres: movieGenreIds.slice(1, 3).length ? movieGenreIds.slice(1, 3) : movieGenreIds.slice(0, 2),
-            voteAverageGte: 7.0,
-            voteCountGte: 200,
-            sortBy: 'vote_average.desc',
-            page: movieDiscoverPage,
-          }),
-          []
-        ),
-        withTimeout(
-          this.tmdb.discover({
-            type: 'tv',
-            withGenres: tvGenreIds.slice(0, 2),
-            voteAverageGte: 6.8,
-            voteCountGte: 100,
-            sortBy: 'popularity.desc',
-            page: 1,
-          }),
-          []
-        ),
-        withTimeout(
-          this.tmdb.discover({
-            type: 'tv',
-            withGenres: tvGenreIds.slice(1, 3).length ? tvGenreIds.slice(1, 3) : tvGenreIds.slice(0, 2),
-            voteAverageGte: 7.0,
-            voteCountGte: 100,
-            sortBy: 'popularity.desc',
-            page: tvDiscoverPage,
-          }),
-          []
-        ),
-      ]);
-
-      const moviePool = [...seedMovieRecs.flat(), ...discoverMoviesP1, ...discoverMoviesRotated, ...localMovies];
-      const tvPool = [...seedTvRecs.flat(), ...discoverTvP1, ...discoverTvRotated, ...localSeries];
-
-      const movies = this.rankAndMix(moviePool, movieGenres.length ? movieGenres : allGenres, ctx, 'dyn-movies', 20);
-      const tvShows = this.rankAndMix(tvPool, tvGenres.length ? tvGenres : allGenres, ctx, 'dyn-tv', 20);
-
-      // Interleave movies & TV recommendations for a balanced "Recommended for You" row
-      const combinedPool: MediaItem[] = [];
-      const maxLen = Math.max(movies.length, tvShows.length);
-      for (let i = 0; i < maxLen; i++) {
-        if (i < movies.length) combinedPool.push(movies[i]);
-        if (i < tvShows.length) combinedPool.push(tvShows[i]);
-      }
-      const forYou = this.rankAndMix(combinedPool, allGenres, ctx, 'dyn-foryou', 20);
-
-      return { forYou, movies, tvShows };
-    } catch (err) {
-      console.warn('[SmartRecommendationEngine] Error computing dynamic recommendations:', err);
-      return {
-        movies: this.rankAndMix(localMovies, movieGenres.length ? movieGenres : allGenres, ctx, 'fallback-movies', 20),
-        tvShows: this.rankAndMix(localSeries, tvGenres.length ? tvGenres : allGenres, ctx, 'fallback-tv', 20),
-        forYou: this.rankAndMix([...localMovies, ...localSeries], allGenres, ctx, 'fallback-all', 20),
-      };
-    }
+    const sections = await this.getDynamicSections(userId);
+    return {
+      forYou: sections.find(s => s.id === 'recommended-for-you')?.items || [],
+      movies: sections.find(s => s.id === 'recommended-movies')?.items || uniqueItems(sections.flatMap(s => s.items).filter(i => i.type === 'Movie')).slice(0, 40),
+      tvShows: sections.find(s => s.id === 'recommended-tv-shows')?.items || uniqueItems(sections.flatMap(s => s.items).filter(i => i.type === 'Series')).slice(0, 40),
+    };
   }
 
-  async getDynamicSections(userId?: string): Promise<MediaRowSection[]> {
-    const { forYou, movies, tvShows } = await this.getDynamicRecommendations(userId);
-    const sections: MediaRowSection[] = [];
-    if (forYou.length > 0) {
-      sections.push({
-        id: 'recommended-for-you',
-        title: 'Recommended for You',
-        items: forYou,
-      });
-    }
-    if (movies.length > 0) {
-      sections.push({
-        id: 'recommended-movies',
-        title: 'Recommended Movies',
-        items: movies,
-      });
-    }
-    if (tvShows.length > 0) {
-      sections.push({
-        id: 'recommended-tv-shows',
-        title: 'Recommended TV Shows',
-        items: tvShows,
-      });
-    }
+  private kidsProfileRating(userId?: string): KidsRating | null {
+    if (!userId) return null;
+    const profile = readState<UserProfile[]>('profiles', []).find(p => p.id === userId || p.historyUserId === userId);
+    return profile && isKids(profile) ? profile.kidsRating : null;
+  }
+
+  async getDynamicSections(userId?: string, context = viewingContext()): Promise<MediaRowSection[]> {
+    // Include history and library revisions so a completed watch or scan refreshes the feed.
+    const kidsRating = this.kidsProfileRating(userId);
+    const ctx = this.getLibraryContext(userId);
+    const genres = this.getTopGenres(userId);
+    const watchlist = this.getWatchlistSignals(userId);
+    const signals = recommendationSignals(userId || 'default', context);
+    const learnedGenres = [...signals.genreWeights].filter(([, weight]) => weight > 0).sort((a, b) => b[1] - a[1]).map(([genre]) => genre);
+    const discoveryGenres = [...new Map([...learnedGenres, ...genres].map(genre => [genre.toLowerCase(), genre])).values()].slice(0, 10);
+    const key = JSON.stringify([getServerConfig().traktEnabled, getServerConfig().traktClientId, process.env.DATA_DIR || '', getNativeLibraryRevision(), userId || '', kidsRating || '', this.tmdb.isConfigured(), genres, watchlist, context, learningRevision(userId || 'default'),
+      [...ctx.watchedItemIds], ctx.libraryItems.map(i => [i.id, i.tmdbId, i.status])]);
+    const cached = recommendationCache.get(key);
+    if (cached && cached.expires > Date.now()) return structuredClone(await cached.value);
+    const value = this.buildSections(userId, ctx, discoveryGenres, watchlist, signals, kidsRating);
+    recommendationCache.set(key, { expires: Date.now() + 5 * 60 * 1000, value });
+    // Bound memory across profiles and library revisions.
+    while (recommendationCache.size > 32) recommendationCache.delete(recommendationCache.keys().next().value!);
+    try { return structuredClone(await value); }
+    catch (error) { recommendationCache.delete(key); throw error; }
+  }
+
+  private async buildSections(
+    userId: string | undefined,
+    ctx: ReturnType<SmartRecommendationEngine['getLibraryContext']>,
+    genres: string[],
+    watchlist: WatchlistItem[],
+    signals: RecommendationSignals,
+    kidsRating: KidsRating | null = null,
+  ): Promise<MediaRowSection[]> {
+    const isKidsMode = Boolean(kidsRating);
+    const kidsMovieExclude = [27, 80, 53, 10752]; // Horror, Crime, Thriller, War
+    const kidsTvExclude = [80, 10768, 10766]; // Crime, War & Politics, Soap
+    const kidsAllowedGenres = new Set(['animation', 'family', 'kids', 'adventure', 'comedy', 'fantasy', 'music', 'science fiction', 'action & adventure', 'sci-fi & fantasy']);
+    const seedsPromise = (async () => {
+      const watchedSeeds = this.tmdb.isConfigured() ? await this.getRecentSeeds(userId, undefined, 8) : [];
+      const streamSeeds = signals.recentItems.filter(item => item.tmdbId).map(item => ({
+        tmdbId: item.tmdbId!, title: item.title, type: item.type === 'Movie' ? 'movie' as const : 'tv' as const,
+      }));
+      const seeds = [...new Map([...streamSeeds, ...watchedSeeds].map(seed => [`${seed.type}:${seed.tmdbId}`, seed])).values()].slice(0, 8);
+      return seeds;
+    })();
+    const seedRowsPromise = seedsPromise.then(seeds => Promise.all(seeds.map(async (seed, index) => ({
+        purpose: 'similar' as const, seedPriority: index,
+        id: `recommended-because-${seed.type}-${seed.tmdbId}`,
+        title: `Because You Watched ${seed.title}`,
+        items: (await Promise.all([1, 2, 3, 4].map(page =>
+          withTimeout(this.tmdb.getRecommendations(seed.tmdbId, seed.type, page), [])))).flat(),
+      }))));
+    const extraCandidatesPromise = seedsPromise.then(async seeds => {
+      const selected = seeds.slice(0, 3);
+      const [similar, metadata, trakt] = await Promise.all([
+        Promise.all(selected.map(seed => withTimeout(this.tmdb.getSimilar(seed.tmdbId, seed.type), []))),
+        Promise.all(selected.map(seed => withTimeout(this.tmdb.getMetadataCandidates(seed.tmdbId, seed.type), { seed: null, items: [] }, 4000))),
+        isKidsMode ? Promise.resolve([] as MediaItem[]) : withTimeout(new TraktSuggestions().candidates(selected, this.tmdb), [], 6500),
+      ]);
+      return { similar: similar.flat(), metadata: metadata.flatMap(result => result.items), seeds: metadata.flatMap(result => result.seed ? [result.seed] : []), trakt };
+    });
+    const baseGenres = isKidsMode
+      ? [...genres.filter(g => kidsAllowedGenres.has(g.toLowerCase().trim())), 'Animation', 'Family', 'Kids', 'Adventure', 'Comedy', 'Fantasy', 'Music', 'Science Fiction']
+      : [...genres, 'Action', 'Comedy', 'Drama', 'Crime',
+          'Science Fiction', 'Documentary', 'Animation', 'Mystery', 'Family', 'Romance',
+          'Horror', 'Thriller', 'Fantasy', 'History', 'War', 'Music', 'Western', 'Adventure'];
+    const genreNames = [...new Map(baseGenres.map(genre => [genre.toLowerCase().trim(), genre] as const)).values()].slice(0, isKidsMode ? 10 : 18);
+    const genreRowsPromise = this.tmdb.isConfigured() ? Promise.all(genreNames.map(async genre => {
+      const items = (await Promise.all((['movie', 'tv'] as const).map(async type => {
+        const ids = this.mapGenreIds([genre], type);
+        if (!ids.length) return [];
+        return (await Promise.all([1, 2].map(page => withTimeout(this.tmdb.discover({
+          type,
+          withGenres: ids,
+          ...(isKidsMode ? {
+            withoutGenres: type === 'movie' ? kidsMovieExclude : kidsTvExclude,
+            ...(type === 'movie' && kidsRating ? { certificationCountry: 'GB', certificationLte: kidsRating } : {}),
+          } : {}),
+          page,
+          voteAverageGte: 6,
+          voteCountGte: isKidsMode ? 20 : 50,
+        }), [])))).flat();
+      }))).flat();
+      return { purpose: 'genre' as const, affinityGenres: [genre], id: `recommended-genre-${genre.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+        title: genres.includes(genre) ? `${genre} Picks for You` : `Explore ${genre}`, items };
+    })) : genreNames.map(genre => ({
+      purpose: 'genre' as const, affinityGenres: [genre],
+      id: `recommended-genre-${genre.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+      title: `${genre} in Your Library`,
+      items: ctx.libraryItems.filter(i => i.genres.some(g => g.toLowerCase() === genre.toLowerCase())),
+    }));
+    const trendingPromise = !this.tmdb.isConfigured()
+      ? Promise.resolve([] as MediaItem[])
+      : isKidsMode
+        ? Promise.all([
+            withTimeout(this.tmdb.discover({ type: 'movie', withGenres: [16, 10751], withoutGenres: kidsMovieExclude, certificationCountry: 'GB', certificationLte: kidsRating!, voteAverageGte: 6, voteCountGte: 20 }), []),
+            withTimeout(this.tmdb.discover({ type: 'tv', withGenres: [10762], withoutGenres: kidsTvExclude, voteAverageGte: 6, voteCountGte: 10 }), []),
+          ]).then(parts => parts.flat())
+        : withTimeout(this.tmdb.getTrending('week'), []);
+    const watchlistRowsPromise = Promise.all(watchlist.slice(0, 3).map(async (saved, index) => {
+      const local = ctx.libraryItems.find(item => item.id === saved.itemId);
+      const match = /^tmdb-(?:movie-|tv-)?(\d+)$/.exec(saved.itemId);
+      const tmdbId = local?.tmdbId || (match ? Number(match[1]) : undefined);
+      const type = saved.type === 'Series' ? 'tv' : 'movie';
+      const items = this.tmdb.isConfigured() && tmdbId
+        ? await withTimeout(this.tmdb.getRecommendations(tmdbId, type), []) : [];
+      return { id: `recommended-watchlist-${saved.itemId}`, title: `More Like ${saved.title}`,
+        purpose: 'watchlist' as const, seedPriority: index, items };
+    }));
+    const likedRowsPromise = Promise.all(signals.ratedItems.slice(0, 3).map(async item => ({
+      id: `recommended-liked-${item.id}`, title: `Because You Like ${item.title}`, purpose: 'similar' as const,
+      items: this.tmdb.isConfigured() && item.tmdbId ? await withTimeout(this.tmdb.getRecommendations(item.tmdbId, item.type === 'Movie' ? 'movie' : 'tv'), []) : [],
+    })));
+    const [seedRows, genreRows, trending, watchlistRows, likedRows, enriched, extra] = await Promise.all([seedRowsPromise, genreRowsPromise,
+      trendingPromise, watchlistRowsPromise, likedRowsPromise,
+      Promise.all([...(isKidsMode ? [] : signals.peerItems), ...signals.ratedItems].slice(0, 12).map(async item => {
+        const local = ctx.libraryItems.find(candidate => candidate.tmdbId && candidate.tmdbId === item.tmdbId && candidate.type === item.type);
+        if (local) return local;
+        if (!item.tmdbId || !this.tmdb.isConfigured()) return null;
+        return withTimeout(this.tmdb.getRecommendationMetadata(item.tmdbId, item.type === 'Movie' ? 'movie' : 'tv'), null);
+      })), extraCandidatesPromise,
+    ]);
+    // Saved titles already present in the candidate pool or library contribute explicit taste signals.
+    const savedIds = new Set(watchlist.map(saved => saved.itemId));
+    const savedGenres = [...ctx.libraryItems, ...genreRows.flatMap(row => row.items), ...seedRows.flatMap(row => row.items)]
+      .filter(item => savedIds.has(item.id)).flatMap(item => item.genres);
+    const learnedGenres = [...signals.genreWeights].filter(([, weight]) => weight > 0).sort((a, b) => b[1] - a[1]).map(([genre]) => genre);
+    const preferredGenres = [...new Map([...learnedGenres, ...savedGenres, ...genres].map(genre => [genre.toLowerCase(), genre])).values()].slice(0, 10);
+    const lists: CandidateList[] = [
+      ...[...seedRows, ...watchlistRows, ...likedRows].map(row => ({ source: 'tmdb_recommendations' as const, items: row.items })),
+      ...genreRows.map(row => ({ source: this.tmdb.isConfigured() ? 'tmdb_discovery' as const : 'library' as const, items: row.items })),
+      { source: 'tmdb_discovery', items: trending }, { source: 'library', items: ctx.libraryItems },
+      ...(isKidsMode ? [] : [{ source: 'household' as const, items: enriched.filter((item): item is MediaItem => Boolean(item) && signals.peerItems.some(peer => contentKey(peer) === contentKey(item!))) }]),
+      { source: 'tmdb_similarity', items: extra.similar }, { source: 'metadata', items: extra.metadata }, { source: 'trakt', items: extra.trakt },
+    ];
+    const fusion = fuseCandidates(lists, sourceWeights(userId || 'default'), [...extra.seeds, ...signals.ratedItems]);
+    const ranked = this.rankAndMix(fusion.items, preferredGenres, ctx, `${userId}:pool`, 2000, false, isKidsMode);
+    const [metadataSupport, semantic] = await Promise.all([enrichCandidates(ranked,this.tmdb,signals).catch(()=>new Map<string,number>()),semanticSupport(ranked,signals,userId||'default').catch(()=>new Map<string,number>())]);
+    const support = new Map(ranked.map(item=>[contentKey(item),(metadataSupport.get(contentKey(item))||0)+(semantic.get(contentKey(item))||0)]));
+    const year = new Date().getFullYear();
+    const proposals: RecommendationRow[] = isKidsMode
+      ? [
+          { purpose: 'personal', id: 'recommended-for-you', title: 'Recommended for You', items: ranked },
+          ...(ctx.watchedItems.length ? [{ purpose: 'library' as const, id: 'recommended-watch-again', title: 'Watch Again', items: ctx.watchedItems }] : []),
+          ...seedRows,
+          ...watchlistRows,
+          ...likedRows,
+          { purpose: 'personal', id: 'recommended-movies', title: 'Family Movie Night', items: ranked.filter(i => i.type === 'Movie') },
+          { purpose: 'personal', id: 'recommended-tv-shows', title: 'Kids & Family Shows', items: ranked.filter(i => i.type === 'Series') },
+          { purpose: 'short', id: 'recommended-short', title: 'Short Cartoons & Episodes', items: ranked.filter(i => (i.durationMinutes || 0) > 0 && i.durationMinutes! <= 35) },
+          { purpose: 'recent', id: 'recommended-new', title: 'Newer Kids Releases', items: ranked.filter(i => (i.year || 0) >= year - 3) },
+          { purpose: 'rated', id: 'recommended-rated', title: 'Top Rated for Kids', items: ranked.filter(i => (i.communityRating || 0) >= 7.5) },
+          { purpose: 'library', id: 'recommended-library', title: 'Discover Your Library', items: ranked.filter(i => i.source === 'native') },
+          ...genreRows,
+          ...buildKidsNarrowRows(ranked),
+          { purpose: 'trending', id: 'recommended-trending', title: 'Popular for Kids', items: trending },
+        ]
+      : [
+          { purpose: 'personal', id: 'recommended-for-you', title: 'Recommended for You', items: ranked },
+          ...seedRows,
+          ...watchlistRows,
+          ...likedRows,
+          { purpose: 'personal', id: 'recommended-similar-viewers', title: 'Viewers With Similar Taste Enjoyed', items: ranked.filter(item => signals.peerItems.some(peer => contentKey(peer) === contentKey(item))) },
+          { purpose: 'genre', id: 'recommended-explore', title: 'Explore Something Different',
+            items: ranked.filter(item => !item.genres.some(genre => preferredGenres.slice(0, 3).some(preferred => preferred.toLowerCase() === genre.toLowerCase()))) },
+          { purpose: 'personal', id: 'recommended-movies', title: 'Recommended Movies', items: ranked.filter(i => i.type === 'Movie') },
+          { purpose: 'personal', id: 'recommended-tv-shows', title: 'Recommended TV Shows', items: ranked.filter(i => i.type === 'Series') },
+          { purpose: 'recent', id: 'recommended-new', title: 'Newer Releases for You', items: ranked.filter(i => (i.year || 0) >= year - 2) },
+          { purpose: 'rated', id: 'recommended-rated', title: 'Highly Rated Picks', items: ranked.filter(i => (i.communityRating || 0) >= 8) },
+          { purpose: 'short', id: 'recommended-short', title: 'Movie Night Under 100 Minutes', items: ranked.filter(i => i.type === 'Movie' && (i.durationMinutes || 0) > 0 && i.durationMinutes! <= 100) },
+          { purpose: 'library', id: 'recommended-library', title: 'Discover Your Library', items: ranked.filter(i => i.source === 'native') },
+          ...genreRows,
+          ...buildNarrowRows(ranked),
+          { purpose: 'trending', id: 'recommended-trending', title: 'Trending This Week', items: trending },
+          { purpose: 'classic', id: 'recommended-classics', title: 'Rediscover the Classics', items: ranked.filter(i => i.year && i.year < year - 20) },
+        ];
+    const eligibleRows = proposals.map(row => ({ ...row,
+      evidence: row.purpose === 'personal' ? fusion.scores : undefined,
+      items: this.rankAndMix(row.items, preferredGenres, ctx, `${userId}:${row.id}`, 2000, true, isKidsMode),
+    }));
+    const sections = selectRecommendationRows(eligibleRows, preferredGenres, userId || '', { signals, support }).map(row => ({ ...row,
+      items: row.items.map(item => ({ ...item, playbackAvailability: cachedPlaybackAvailability(item) })),
+    }));
+    rememberCandidateSources(userId || 'default', sections, fusion.sources);
+    rememberOnlineCandidates(userId || 'default', sections, {
+      signals,
+      fusionScores: fusion.scores,
+      metadataSupport,
+      semanticScores: semanticShadowScores(userId || 'default'),
+    });
     return sections;
   }
 
@@ -447,3 +551,8 @@ export class SmartRecommendationEngine {
     return this.getDynamicSections(userId);
   }
 }
+
+function uniqueItems(items: MediaItem[]): MediaItem[] {
+  return [...new Map(items.map(item => [item.tmdbId ? `${item.type}:${item.tmdbId}` : item.id, item])).values()];
+}
+const recommendationCache = new Map<string, { expires: number; value: Promise<MediaRowSection[]> }>();

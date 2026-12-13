@@ -1,3 +1,5 @@
+import { contextFromHeaders, personaliseSearch, recommendationSignals } from '@/lib/recommendation-signals';
+import { resolveProfileId } from '@/lib/profiles';
 import { log } from '@/log';
 import { withParentalControls } from '@/lib/parental-controls';
 import { HttpRequest, HttpResponse } from '@/http';
@@ -19,6 +21,9 @@ async function handleGET(request: HttpRequest) {
     return HttpResponse.json({ results: [] });
   }
 
+  const profile = await resolveProfileId(request.nextUrl.searchParams.get('userId') || request.cookies.get('homeflix_profile_id')?.value);
+  const signals = recommendationSignals(profile || 'default', contextFromHeaders(request.headers));
+  const rank = (items: MediaItem[]) => personaliseSearch(items, query, signals);
   const tmdb = new TmdbClient();
   const localResults = searchNativeMedia(query);
   const deduplicate = (items: MediaItem[]) => {
@@ -33,7 +38,7 @@ async function handleGET(request: HttpRequest) {
 
   if (!tmdb.isConfigured()) {
     if (localResults.length > 0 || listNativeLibraryItems({ limit: 1 }).length > 0) {
-      return HttpResponse.json({ results: localResults, isDemoMode: false });
+      return HttpResponse.json({ results: rank(localResults), isDemoMode: false });
     }
     if (process.env.HOMESTREAM_DEMO_MODE !== 'true') {
       return HttpResponse.json({ error: 'Configure TMDB or add local media libraries to search.' }, { status: 503 });
@@ -53,7 +58,7 @@ async function handleGET(request: HttpRequest) {
     const uniqueMap = new Map<string, MediaItem>();
     results.forEach((item) => uniqueMap.set(item.title, item));
     return HttpResponse.json({
-      results: Array.from(uniqueMap.values()),
+      results: rank(Array.from(uniqueMap.values())),
       isDemoMode: true,
     });
   }
@@ -64,13 +69,13 @@ async function handleGET(request: HttpRequest) {
 
 
     return HttpResponse.json({
-      results,
+      results: rank(results),
       isDemoMode: false,
     });
   } catch (err: unknown) {
     log.error('Search error:', err);
     return HttpResponse.json({
-      results: localResults,
+      results: rank(localResults),
       error: 'Failed to search media via TMDB',
     }, { status: localResults.length > 0 ? 200 : 500 });
   }

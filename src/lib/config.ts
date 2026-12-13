@@ -64,6 +64,9 @@ export const getServerConfig = (): ServerConfig => {
   const config: ServerConfig = {
     appName,
     tmdbApiKey,
+    traktClientId: fileConfig.traktClientId ?? process.env.TRAKT_CLIENT_ID ?? '',
+    traktEnabled: fileConfig.traktEnabled ?? true,
+    youtubeEnabled: fileConfig.youtubeEnabled ?? true,
     slskdUrl: sanitizeUrl(fileConfig.slskdUrl ?? process.env.SLSKD_URL ?? ''),
     slskdApiKey: fileConfig.slskdApiKey || process.env.SLSKD_API_KEY || '',
     musicPath: fileConfig.musicPath || process.env.MUSIC_PATH || '/music',

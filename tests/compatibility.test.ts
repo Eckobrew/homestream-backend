@@ -23,6 +23,8 @@ test('legacy responses match fixtures captured from the original monolith', asyn
       assert.equal(result.statusCode, fixture.status, fixture.path);
       const actual=result.json();
       if(fixture.path==='/api/auth' || fixture.path==='/api/mobile/v1/capabilities') {assert.equal(actual.canManageIntegrations,false);delete actual.canManageIntegrations;}
+      if(fixture.path==='/api/mobile/v1/capabilities' || fixture.path==='/api/config') {assert.equal(actual.youtubeEnabled,true);delete actual.youtubeEnabled;}
+      if(fixture.path==='/api/config') {assert.equal(actual.hasTraktClientId,false);delete actual.hasTraktClientId;}
       assert.deepEqual(actual, normalize(fixture.body), fixture.path);
     }
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }

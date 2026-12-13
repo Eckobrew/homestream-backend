@@ -1,3 +1,10 @@
+import {observeRecommendation} from '@/lib/recommendation-observability';
+import { createHash } from 'node:crypto';
+import { cachedPlaybackAvailability } from '@/lib/playback-availability';
+import { homeFeedPage, FeedCursorError } from '@/lib/home-feed';
+import { enqueueFeedBuild, readFeedBuild, latestFeedBuild } from '@/lib/recommendation-jobs';
+import type { HomeResponse } from '@/public-api';
+import { contentKey, popularHouseholdKeys, recommendationSignals, contextFromHeaders } from '@/lib/recommendation-signals';
 import { upstreamFailures } from '@/upstream';
 import { getServerConfig } from '@/lib/config';
 import { getStreamResumeItems } from '@/lib/stream-progress';
@@ -30,7 +37,7 @@ function isReleasedItem(item: MediaItem): boolean {
   return true;
 }
 
-async function handleGET(request: HttpRequest) {
+export async function buildHome(request: HttpRequest) {
   const profileId =
     request.nextUrl.searchParams.get('userId') ||
     request.cookies.get('homeflix_profile_id')?.value;
@@ -39,7 +46,7 @@ async function handleGET(request: HttpRequest) {
   const tmdb = new TmdbClient();
 
   try {
-    const resumeItems = [...getNativeResumeItems(targetUserId || 'default', 15), ...await getStreamResumeItems(targetUserId || 'default', 15)];
+    const resumeItems = [...getNativeResumeItems(targetUserId || 'default', 15), ...await getStreamResumeItems(targetUserId || 'default', 25, false)];
     const latestMovies = listNativeLibraryItems({ type: 'Movie', sort: 'recent', limit: 15 });
     const latestSeries = listNativeLibraryItems({ type: 'Series', sort: 'recent', limit: 15 });
     const topRated = listNativeLibraryItems({ sort: 'rating', limit: 15 });
@@ -113,8 +120,8 @@ async function handleGET(request: HttpRequest) {
       heroCandidates = Array.from(uniqueCandidatesMap.values());
     }
 
-    const featuredHeroItems = heroCandidates.slice(0, 5);
-    const heroCandidate = featuredHeroItems[0] || resumeItems[0] || latestMovies[0] || null;
+    let featuredHeroItems = heroCandidates.slice(0, 5);
+    let heroCandidate = featuredHeroItems[0] || resumeItems[0] || latestMovies[0] || null;
 
     const sections: MediaRowSection[] = [];
     const nativeRequestsPromise = getNativeUserRequests(targetUserId);
@@ -129,25 +136,30 @@ async function handleGET(request: HttpRequest) {
     }
 
     const recommendationEngine = new SmartRecommendationEngine(tmdb);
-    const dynamicRecSections = await Promise.race([
-      recommendationEngine.getDynamicSections(targetUserId),
-      new Promise<MediaRowSection[]>((r) => setTimeout(() => r([]), 2800)),
-    ]).catch(() => [] as MediaRowSection[]);
+    const recommendationTask = recommendationEngine.getDynamicSections(targetUserId, contextFromHeaders(request.headers));
+    const dynamicRecSections = await (process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND === '1' ? recommendationTask : Promise.race([
+      recommendationTask,
+      new Promise<MediaRowSection[]>((r) => setTimeout(() => r([]), 5000)),
+    ])).catch(() => [] as MediaRowSection[]);
     for (const recSection of dynamicRecSections) {
       sections.push(recSection);
     }
 
-    const safeTopRated = topRated.filter((i) => i.source !== 'youtube');
-    if (safeTopRated.length > 0) {
-      sections.push({
-        id: 'top-10',
-        title: `Top 10 on ${getServerConfig().appName} Today`,
-        items: safeTopRated.slice(0, 10),
-        isTop10: true,
-      });
+    const signals = recommendationSignals(targetUserId || 'default', contextFromHeaders(request.headers));
+    const permitted = (item: MediaItem) => item.source !== 'youtube' && isReleasedItem(item)
+      && !signals.blocked.has(contentKey(item)) && !signals.failed.has(contentKey(item)) && !['unavailable', 'temporary_failure'].includes(cachedPlaybackAvailability(item).state);
+    const candidates = [...dynamicRecSections.flatMap(row => row.items), ...allCandidates].filter(permitted);
+    const byKey = new Map(candidates.map(item => [contentKey(item), item]));
+    const popular = popularHouseholdKeys().map(key => byKey.get(key)).filter((item): item is MediaItem => Boolean(item)).slice(0, 10);
+    if (popular.length >= 3) sections.push({ id: 'top-10', title: 'Popular in Your Household This Week', items: popular, isTop10: true });
+    else {
+      const rated = topRated.filter(permitted);
+      if (rated.length) sections.push({ id: 'highly-rated-library', title: 'Highly Rated in Your Library', items: rated.slice(0, 10) });
     }
-
-    const safeMovies = latestMovies.filter((i) => i.source !== 'youtube');
+    const rankedHero = [...new Map(candidates.filter(item => item.backdropUrl && item.overview).map(item => [contentKey(item), item])).values()].slice(0, 5);
+    featuredHeroItems = rankedHero;
+    heroCandidate = rankedHero[0] || null;
+    const safeMovies = latestMovies.filter(permitted);
     if (safeMovies.length > 0) {
       sections.push({
         id: 'recent-movies',
@@ -156,11 +168,12 @@ async function handleGET(request: HttpRequest) {
       });
     }
 
-    if (latestSeries.length > 0) {
+    const safeSeries = latestSeries.filter(permitted);
+    if (safeSeries.length > 0) {
       sections.push({
         id: 'recent-series',
         title: 'Recently Added TV Shows',
-        items: latestSeries,
+        items: safeSeries,
       });
     }
 
@@ -168,7 +181,6 @@ async function handleGET(request: HttpRequest) {
 
     if (tmdb.isConfigured()) {
       try {
-        const engine = new SmartRecommendationEngine(tmdb);
         const tmdbTimeout = <T,>(p: Promise<T>, fallback: T): Promise<T> =>
           Promise.race([p, new Promise<T>((r) => setTimeout(() => r(fallback), 2500))]);
         const [
@@ -179,17 +191,17 @@ async function handleGET(request: HttpRequest) {
           popularTv,
         ] = await Promise.all([
           nativeRequestsPromise,
-          tmdbTimeout(engine.getPersonalizedSections(targetUserId), []),
+          Promise.resolve(dynamicRecSections),
           tmdbTimeout(tmdb.getTrending(), []),
           tmdbTimeout(tmdb.getPopularMovies(), []),
           tmdbTimeout(tmdb.getPopularTv(), []),
         ]);
 
-        const releasedTrending = trending.filter(isReleasedItem);
+        const releasedTrending = trending.filter(permitted);
         if (releasedTrending.length > 0) {
           sections.push({
             id: 'trending-tmdb',
-            title: 'Trending & Streamable',
+            title: 'Trending This Week',
             items: releasedTrending,
           });
         }
@@ -200,7 +212,7 @@ async function handleGET(request: HttpRequest) {
           requestSections.push({
             id: 'requests-popular',
             title: 'Popular Titles',
-            items: trending,
+            items: trending.filter(permitted),
           });
         }
 
@@ -208,7 +220,7 @@ async function handleGET(request: HttpRequest) {
           requestSections.push({
             id: 'requests-top-movies',
             title: 'Top Movies',
-            items: popularMovies,
+            items: popularMovies.filter(permitted),
           });
         }
 
@@ -216,7 +228,7 @@ async function handleGET(request: HttpRequest) {
           requestSections.push({
             id: 'requests-top-tv',
             title: 'Top TV Shows',
-            items: popularTv,
+            items: popularTv.filter(permitted),
           });
         }
 
@@ -249,4 +261,55 @@ async function handleGET(request: HttpRequest) {
   }
 }
 
-export const GET = withParentalControls(handleGET);
+async function handleGET(request: HttpRequest) {
+  const sizeRaw = request.nextUrl.searchParams.get('pageSize');
+  if (!sizeRaw) return buildHome(request); // Existing clients keep the complete response during migration.
+  const size = Number(sizeRaw);
+  if (!Number.isInteger(size) || size < 1 || size > 12) return HttpResponse.json({ error: 'pageSize must be between 1 and 12' }, { status: 400 });
+  const profile = await resolveProfileId(request.nextUrl.searchParams.get('userId') || request.cookies.get('homeflix_profile_id')?.value) || 'default';
+  const context = contextFromHeaders(request.headers);
+  const signals = recommendationSignals(profile, context);
+  const library = listNativeLibraryItems({ sort: 'recent', limit: 40 }).filter(item => !signals.blocked.has(contentKey(item)) && !signals.failed.has(contentKey(item)));
+  const resume = [...getNativeResumeItems(profile, 15), ...await getStreamResumeItems(profile, 25, false)].filter(item => item.source !== 'youtube');
+  const fallback: HomeResponse = { hero: library[0] || null, heroItems: library.slice(0, 5), sections: [
+    ...(resume.length ? [{ id: 'continue-watching', title: 'Continue Watching', items: resume }] : []),
+    ...(library.length ? [{ id: 'recent-library', title: 'Recently Added to Your Library', items: library }] : []),
+  ], requestSections: [], isDemoMode: false };
+  if (request.nextUrl.searchParams.get('utilityOnly') === '1') return HttpResponse.json({ ...fallback, sections: fallback.sections.filter(row => row.id === 'continue-watching') }, {headers:{'Cache-Control':'no-store'}});
+  const scope = JSON.stringify([process.env.DATA_DIR || '', profile]);
+  try {
+    const page = await homeFeedPage(scope, size, async () => {
+      if (process.env.RECOMMENDATION_WORKER === 'external') {
+        const headers = Object.fromEntries(['accept-language', 'user-agent', 'x-homestream-context'].flatMap(name => request.headers.get(name) ? [[name, request.headers.get(name)!]] : []));
+        const config = getServerConfig();
+        headers['x-homestream-provider-revision'] = createHash('sha256').update(JSON.stringify([config.tmdbApiKey, config.traktClientId, config.traktEnabled])).digest('hex');
+        headers['x-homestream-build-version'] = '2';
+        const fresh = latestFeedBuild(profile, headers, 5 * 60000);
+        if (fresh) return fresh;
+        const previous = latestFeedBuild(profile, headers);
+        const id = enqueueFeedBuild(profile, headers);
+        if (previous) return previous;
+        for (let attempt = 0; attempt < 120; attempt++) {
+          const result = readFeedBuild(id);
+          if (result) return result;
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+        throw new Error('Recommendation worker timed out');
+      }
+      const response = await buildHome(request);
+      if (!response.ok) throw new Error('Media feed unavailable');
+      return await response.json() as HomeResponse;
+    }, fallback, request.nextUrl.searchParams.get('cursor') || undefined);
+    // Viewing progress changes independently of the frozen recommendation snapshot.
+    if (!request.nextUrl.searchParams.get('cursor') || page.sections.some(row => row.id === 'continue-watching')) {
+      page.sections = [
+        ...(resume.length ? [{ id: 'continue-watching', title: 'Continue Watching', items: resume }] : []),
+        ...page.sections.filter(row => row.id !== 'continue-watching'),
+      ];
+    }
+    return HttpResponse.json(page, { headers: { 'Cache-Control': 'no-store', ...(page.recommendationsPending ? { 'Retry-After': '2' } : {}) } });
+  } catch (error) {
+    return HttpResponse.json({ error: error instanceof Error ? error.message : 'Feed unavailable' }, { status: error instanceof FeedCursorError ? 409 : 503 });
+  }
+}
+export const GET = withParentalControls(async (request:HttpRequest)=>{const start=performance.now();try{const response=await handleGET(request);observeRecommendation('home-feed',response.ok?'success':'failed',performance.now()-start);return response;}catch(error){observeRecommendation('home-feed','failed',performance.now()-start);throw error;}});

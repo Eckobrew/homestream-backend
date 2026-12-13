@@ -1,3 +1,6 @@
+import { contextFromHeaders, recordLearningProgress, validRecommendationOrigin, canonicalPlayableId } from '@/lib/recommendation-signals';
+import { stateDatabase } from '@/state/database';
+import type { MediaItem } from '@/types';
 import { log } from '@/log';
 import { withParentalControls } from '@/lib/parental-controls';
 import { HttpRequest, HttpResponse } from '@/http';
@@ -42,8 +45,8 @@ async function handlePOST(request: HttpRequest) {
         return HttpResponse.json({ success: true, updated: true });
       }
       const updated = action === 'startOver'
-        ? startOverNativeItem(nativeProfileId, itemId)
-        : hideFromContinueWatching(nativeProfileId, itemId);
+        ? startOverNativeItem(nativeProfileId, canonicalPlayableId(itemId))
+        : hideFromContinueWatching(nativeProfileId, canonicalPlayableId(itemId));
       if (action === 'startOver') saveStreamProgress(effectiveProfileId, itemId, 0);
       return HttpResponse.json({ success: true, updated });
     }
@@ -51,22 +54,38 @@ async function handlePOST(request: HttpRequest) {
     if (!Number.isSafeInteger(positionTicks) || positionTicks < 0 || [isPaused, isStopped, isStarted].some(flag => flag !== undefined && typeof flag !== 'boolean')) {
       return HttpResponse.json({ error: 'Valid itemId, positionTicks and playback flags required' }, { status: 400 });
     }
+    if (body.sessionId !== undefined && (typeof body.sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.sessionId))) return HttpResponse.json({ error: 'Invalid playback session' }, { status: 400 });
+    const observation = { sessionId: body.sessionId, playableId: itemId, isPaused, isStopped, isStarted, recommendation: validRecommendationOrigin(body.recommendation) };
     const recordedAtMs = typeof recordedAt === 'number' && Number.isSafeInteger(recordedAt) && recordedAt > 0 ? recordedAt : undefined;
 
     if (itemId.startsWith('nat-')) {
       const fileRow = resolveNativeFileByItemOrFileId(itemId);
       const fileDurationTicks = fileRow?.duration_ticks || 0;
+      const nativeItemId = fileRow?.episode_id || fileRow?.item_id || itemId;
+      observation.playableId = nativeItemId;
       const res = recordNativeWatchProgress(
         nativeProfileId,
-        itemId,
+        nativeItemId,
         positionTicks,
         fileDurationTicks,
-        undefined,
+        false, // Completion is determined from measured viewing below, rather than a seek near the end.
         undefined,
         isPaused || isStarted || isStopped ? 0 : 10,
         recordedAtMs
       );
+      const metadata = stateDatabase().prepare(`SELECT m.id,m.type,m.title,m.tmdb_id,m.genres_json,e.season_number,e.episode_number FROM native_watch_history p LEFT JOIN native_media_episodes e ON e.id=p.item_id
+          JOIN native_media_items m ON m.id=COALESCE(p.series_id,p.item_id) WHERE p.profile_id=? AND p.item_id=?`)
+          .get(nativeProfileId, nativeItemId) as {id:string;type:MediaItem['type'];title:string;tmdb_id?:number;genres_json:string;season_number?:number;episode_number?:number} | undefined;
+      const learnedItem = metadata ? { id: metadata.id, type: metadata.type, title: metadata.title, tmdbId: metadata.tmdb_id,
+          genres: JSON.parse(metadata.genres_json || '[]'), seasonNumber: metadata.season_number, episodeNumber: metadata.episode_number, source: 'native' } as MediaItem : null;
+      if (learnedItem) recordLearningProgress(nativeProfileId, learnedItem, positionTicks / 10000000, fileDurationTicks / 10000000, contextFromHeaders(request.headers), recordedAtMs, observation);
       if (!res.skippedStale) {
+        if (learnedItem && fileDurationTicks > 0 && positionTicks >= fileDurationTicks * 0.9 && stateDatabase().prepare(
+          'SELECT 1 FROM recommendation_playback_sessions WHERE profile_id=? AND playable_id=? AND completed=1 LIMIT 1'
+        ).get(nativeProfileId, nativeItemId)) {
+          stateDatabase().prepare('UPDATE native_watch_history SET played=1,position_ticks=0 WHERE profile_id=? AND item_id=?').run(nativeProfileId, nativeItemId);
+        }
+        if (nativeItemId !== itemId) saveStreamProgress(effectiveProfileId, nativeItemId, positionTicks);
         saveStreamProgress(effectiveProfileId, itemId, positionTicks);
         touchNativeTranscodeSessionByItem(fileRow?.item_id || itemId, effectiveProfileId);
         touchNativeTranscodeSessionByItem(fileRow?.item_id || itemId, nativeProfileId);
@@ -75,6 +94,8 @@ async function handlePOST(request: HttpRequest) {
     }
 
     await saveCatalogStreamProgress(nativeProfileId, itemId, positionTicks, recordedAtMs);
+    const saved = stateDatabase().prepare('SELECT metadata_json,duration_ticks FROM stream_resume_metadata WHERE profile_id=? AND item_id=?').get(nativeProfileId, itemId) as {metadata_json:string;duration_ticks:number} | undefined;
+    if (saved) recordLearningProgress(nativeProfileId, JSON.parse(saved.metadata_json) as MediaItem, positionTicks / 10000000, saved.duration_ticks / 10000000, contextFromHeaders(request.headers), recordedAtMs, observation);
     return HttpResponse.json({ success: true });
   } catch (err) {
     log.error('Error reporting playback progress:', err);

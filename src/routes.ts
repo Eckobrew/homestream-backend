@@ -1,3 +1,4 @@
+import * as recommendationsService from './services/recommendations/handler';
 import * as music from './services/music/handler';
 import * as books from './services/books/handler';
 import * as requested from './services/requested/handler';
@@ -14,6 +15,7 @@ import * as service7 from './services/media/[id]/recommendations/handler';
 import * as service8 from './services/mobile/v1/[...path]/handler';
 import * as service9 from './services/playback/handler';
 import * as service10 from './services/playback/progress/handler';
+import * as serviceImportNetflix from './services/playback/import-netflix/handler';
 import * as service11 from './services/preview-stream/handler';
 import * as service12 from './services/profiles/handler';
 import * as serviceAccounts from './services/accounts/handler';
@@ -32,6 +34,7 @@ import * as service18 from './services/webhook/arr/handler';
 import * as sessions from './services/sessions/handler';
 import * as castBridge from './services/cast-bridge/handler';
 export const routes = [
+  {path:'/api/recommendations',methods:['GET','POST'],service:recommendationsService},
   {path:'/api/music',methods:['GET'],service:music},
   {path:'/api/music/album',methods:['GET','DELETE'],service:music},
   {path:'/api/music/artwork',methods:['GET'],service:music},
@@ -83,6 +86,7 @@ export const routes = [
   { path: "/api/mobile/v1/*", methods: ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"], service: service8 },
   { path: "/api/playback", methods: ["GET"], service: service9 },
   { path: "/api/playback/progress", methods: ["POST"], service: service10 },
+  { path: "/api/playback/import-netflix", methods: ["POST"], service: serviceImportNetflix },
   { path: "/api/preview-stream", methods: ["GET"], service: service11 },
   { path: "/api/profiles", methods: ["GET", "POST"], service: service12 },
   { path: "/api/accounts", methods: ["GET", "POST"], service: serviceAccounts },

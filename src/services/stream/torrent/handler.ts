@@ -1,3 +1,5 @@
+import { rememberPlaybackAvailability } from '@/lib/playback-availability';
+import { internalTorrentSourceHeaders } from '@/authenticate';
 import { castStreamResponse } from '@/lib/cast-stream';
 import { videoEncodeSlotsFromStreams } from '@/media/encode-capacity';
 import { prepareHardwareEncoding } from '@/lib/native-hardware';
@@ -16,13 +18,14 @@ import { spawn } from 'node:child_process';
 import path from 'path';
 import { log } from '@/log';
 
-async function probeDuration(url: string): Promise<number> {
+async function probeDuration(url: string, headers?: string): Promise<number> {
   return new Promise((resolve) => {
     const proc = spawn('ffprobe', [
       '-v', 'error',
       '-show_entries', 'format=duration',
       '-of', 'default=noprint_wrappers=1:nokey=1',
       '-rw_timeout', '10000000',
+      ...(headers ? ['-headers', headers] : []),
       url
     ]);
     let out = '';
@@ -49,6 +52,7 @@ async function handleGET(request: HttpRequest) {
     const probeParam = searchParams.get('probe') === '1';
     const startSec = parseFloat(searchParams.get('start') || String(Number(searchParams.get('startTimeTicks') || 0) / 10000000));
 
+    const availabilityTarget = tmdbIdParam && /^\d+$/.test(tmdbIdParam) ? typeParam === 'movie' ? `movie:${Number(tmdbIdParam)}` : `tv:${Number(tmdbIdParam)}:${Number(seasonParam) || 1}:${Number(episodeParam) || 1}` : undefined;
     let torrentSource: string | Buffer | null = magnetParam || null;
 
     // Share release lookup between browser playback, duration probing and retries.
@@ -97,9 +101,11 @@ async function handleGET(request: HttpRequest) {
     }
 
     if (!torrentSource) {
+      if (availabilityTarget) rememberPlaybackAvailability(availabilityTarget, 'unavailable', 'No suitable release found');
       return HttpResponse.json({ error: 'No streamable release found' }, { status: 404 });
     }
 
+    if (availabilityTarget) rememberPlaybackAvailability(availabilityTarget, 'release_found', 'A suitable release was found');
     // 2. Initialize in-process streaming engine
     const active = getOrCreateTorrentEngine(torrentSource);
 
@@ -111,6 +117,7 @@ async function handleGET(request: HttpRequest) {
     try {
       await Promise.race([active.ready, timeout]);
     } catch (err: any) {
+      if (availabilityTarget) rememberPlaybackAvailability(availabilityTarget, 'temporary_failure', 'Swarm metadata unavailable');
       active.destroy(); // Retry discovery instead of retaining a failed tracker lookup.
       return HttpResponse.json({ error: err?.message || 'Failed connecting to swarm metadata' }, { status: 504 });
     } finally {
@@ -143,7 +150,10 @@ async function handleGET(request: HttpRequest) {
           break;
         }
       }
-      if (!targetFile) return HttpResponse.json({ error: 'Requested episode not found in torrent' }, { status: 404 });
+      if (!targetFile) {
+        if (availabilityTarget) rememberPlaybackAvailability(availabilityTarget, 'unavailable', 'Episode missing from release');
+        return HttpResponse.json({ error: 'Requested episode not found in torrent' }, { status: 404 });
+      }
     }
 
     // Default to largest video file if no specific episode match
@@ -196,13 +206,14 @@ async function handleGET(request: HttpRequest) {
     if (seasonParam) sourceQuery.set('season', seasonParam);
     if (episodeParam) sourceQuery.set('episode', episodeParam);
     const sourceUrl = `${internalHost}/api/stream/torrent?${sourceQuery}`;
+    const sourceHeaders = internalTorrentSourceHeaders();
 
     if (probeParam) {
-      return HttpResponse.json({ durationSeconds: await probeDuration(sourceUrl) });
+      return HttpResponse.json({ durationSeconds: await probeDuration(sourceUrl, sourceHeaders) });
     }
 
-    const sourceVideo = await probeStreamVideo(sourceUrl);
-    if (searchParams.get('receiver') === 'cast') return castStreamResponse(request, sourceUrl, sourceVideo);
+    const sourceVideo = await probeStreamVideo(sourceUrl, sourceHeaders);
+    if (searchParams.get('receiver') === 'cast') return castStreamResponse(request, sourceUrl, sourceVideo, sourceHeaders);
     if (startSec === 0 && canDirectStreamSource(sourceVideo, searchParams, ext)) {
       return torrentStreamFileResponse(request, targetFile, types[ext] || 'video/mp4',
         () => active.acquireReader(), () => active.releaseReader(targetFile));
@@ -230,7 +241,7 @@ async function handleGET(request: HttpRequest) {
       ffmpegArgs.push('-ss', startSec.toString());
     }
 
-    ffmpegArgs.push('-rw_timeout', '120000000', '-i', sourceUrl);
+    ffmpegArgs.push('-headers', sourceHeaders, '-rw_timeout', '120000000', '-i', sourceUrl);
     ffmpegArgs.push('-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn');
 
     ffmpegArgs.push(...videoStrategy.args);

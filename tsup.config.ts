@@ -1,2 +1,2 @@
 import { defineConfig } from 'tsup';
-export default defineConfig({ entry: { server:'src/server.ts','import-state':'scripts/import-state.ts','backup-state':'scripts/backup-state.ts' }, removeNodeProtocol: false, clean:true });
+export default defineConfig({ entry: { server:'src/server.ts','enrichment-check':'scripts/check-enrichment.ts','semantic-benchmark':'scripts/benchmark-semantic.ts','sync-netflix-progress':'scripts/sync-netflix-progress.ts','recommendation-worker':'src/recommendation-worker.ts','import-state':'scripts/import-state.ts','backup-state':'scripts/backup-state.ts' }, external:['onnxruntime-web','@huggingface/tokenizers'], removeNodeProtocol: false, clean:true });

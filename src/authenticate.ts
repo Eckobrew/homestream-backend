@@ -1,10 +1,30 @@
+import crypto from 'node:crypto';
 import { HttpRequest, HttpResponse } from './http';
 import { validRequestOrigin } from './lib/request-origin';
 import { isRequestLocalOrTailscale } from './lib/network';
 import { readSession } from './lib/session';
+
+const INTERNAL_TORRENT_SOURCE_TOKEN = crypto.randomBytes(32).toString('hex');
+
+export function internalTorrentSourceHeaders(): string {
+  return `Authorization: Bearer ${INTERNAL_TORRENT_SOURCE_TOKEN}\r\n`;
+}
+
+export function isInternalTorrentSourceRequest(request: HttpRequest): boolean {
+  if (request.nextUrl.pathname !== '/api/stream/torrent' || request.nextUrl.searchParams.get('source') !== '1') {
+    return false;
+  }
+  const auth = request.headers.get('authorization') || '';
+  if (!auth.startsWith('Bearer ')) return false;
+  const token = auth.slice(7);
+  if (token.length !== INTERNAL_TORRENT_SOURCE_TOKEN.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(INTERNAL_TORRENT_SOURCE_TOKEN));
+}
+
 export async function authenticate(request: HttpRequest): Promise<HttpRequest | HttpResponse> {
   const path = request.nextUrl.pathname;
   if (path === '/api/auth' || path.startsWith('/api/mobile/v1/')) return request;
+  if (isInternalTorrentSourceRequest(request)) return request;
   const webhook = process.env.HOMESTREAM_WEBHOOK_TOKEN || '';
   if (path === '/api/webhook/arr' && webhook.length >= 32 && request.headers.get('authorization') === `Bearer ${webhook}`) return request;
   if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && !validRequestOrigin(request)) return HttpResponse.json({ error: 'Invalid origin' }, { status: 403 });

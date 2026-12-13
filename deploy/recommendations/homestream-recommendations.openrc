@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# Alpine LXC example; adapt paths and service identity to the installation.
+name="homestream-recommendations"
+command="/opt/native/homestream-recommendations.sh"
+command_user="homestream"
+supervisor="supervise-daemon"
+output_log="/var/log/native/homestream-recommendations.log"
+error_log="/var/log/native/homestream-recommendations.log"
+respawn_delay=5
+respawn_max=0
+depend() { need net; }
+start_pre() {
+  /usr/local/sbin/native-storage-check || return 1
+  checkpath -f -o homestream:homestream -m 0640 "$output_log"
+}

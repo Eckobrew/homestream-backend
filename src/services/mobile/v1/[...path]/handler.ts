@@ -1,3 +1,5 @@
+import { getStreamResumeItems } from '@/lib/stream-progress';
+import * as recommendationsService from '@/services/recommendations/handler';
 import * as integrationsService from '@/services/integrations/handler';
 import * as musicService from '@/services/music/handler';
 import * as booksService from '@/services/books/handler';
@@ -205,11 +207,13 @@ async function dispatchContent(request: HttpRequest, context: Context) {
   }
   if (get && route === 'trailer') return trailer(request);
 
+  const diagnosticRequest=get&&route==='recommendations'&&request.nextUrl.searchParams.get('metrics')==='true';
   const adminService = route === 'native/library' ? nativeLibrary : route === 'accounts' ? accounts : null;
-  if (adminService || (get && (route === 'capabilities' || route === 'session/status'))) {
+  if (adminService || diagnosticRequest || (get && (route === 'capabilities' || route === 'session/status'))) {
     const profile = await activeProfile(request);
     const localPaired = isLocallyPairedDeviceToken(request.headers.get('authorization')?.replace(/^Bearer /i, '') || '');
     const isAdmin = session ? session.admin === true : Boolean(localPaired && profile && !isKids(profile) && profile.isAdministrator !== false);
+    if(diagnosticRequest){if(!isAdmin)return HttpResponse.json({error:'Administrator access required'},{status:403});return recommendationsService.GET(request);}
     if (adminService) {
       if (!isAdmin) return HttpResponse.json({ error: 'Administrator access required' }, { status: 403 });
       if (get) return adminService.GET(request);
@@ -217,14 +221,14 @@ async function dispatchContent(request: HttpRequest, context: Context) {
       return HttpResponse.json({ error: 'Method not allowed' }, { status: 405 });
     }
     if (route === 'capabilities') {
-      return HttpResponse.json({ apiVersion: 1, appName: getServerConfig().appName || 'HomeStream', cast: true, canManageIntegrations: isAdmin });
+      return HttpResponse.json({ youtubeEnabled: getServerConfig().youtubeEnabled !== false, apiVersion: 1, appName: getServerConfig().appName || 'HomeStream', cast: true, canManageIntegrations: isAdmin });
     }
     return HttpResponse.json({ profile, revision: profile ? kidsPolicyRevision(profile) : '', canManageIntegrations: isAdmin });
   }
 
   if (get && route === 'continue-watching') {
-    const profileId = session?.id || request.nextUrl.searchParams.get('userId') || 'default';
-    return HttpResponse.json({ items: getNativeResumeItems((await resolveProfileId(profileId)) || 'default') });
+    const profileId = (await resolveProfileId(session?.id || request.nextUrl.searchParams.get('userId') || 'default')) || 'default';
+    return HttpResponse.json({ items: [...getNativeResumeItems(profileId, 15), ...await getStreamResumeItems(profileId, 25, false)] });
   }
 
   if ((route === 'profiles' || route.startsWith('profiles/')) &&
@@ -412,6 +416,7 @@ async function dispatchContent(request: HttpRequest, context: Context) {
     return get ? accountsService.GET(request) : accountsService.POST(request);
   }
   if (route === 'syncplay') return get ? syncplayService.GET(request) : syncplayService.POST(request);
+  if (route === 'recommendations') return get ? recommendationsService.GET(request) : recommendationsService.POST(request);
   if (route === 'watchlist') {
     if (request.method === 'DELETE') return watchlistService.DELETE(request);
     return get ? watchlistService.GET(request) : watchlistService.POST(request);

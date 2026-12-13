@@ -110,7 +110,7 @@ test('autoApproveHighConfidenceSkips retroactively promotes >= 0.90 intro, recap
   }
 });
 
-test('SmartRecommendationEngine builds dynamic Recommended for You / Movies / TV Shows without Because You Watched', async () => {
+test('SmartRecommendationEngine keeps core rows for a small catalog and omits sparse themed rows', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'homestream-rec-test-'));
   process.env.DATA_DIR = tmpDir;
   process.env.HOMESTREAM_SESSION_SECRET = '0123456789abcdef0123456789abcdef';
@@ -155,6 +155,9 @@ test('SmartRecommendationEngine builds dynamic Recommended for You / Movies / TV
 
     const mockTmdb = {
       isConfigured: () => true,
+      getTrending: async () => [],
+      getSimilar: async () => [],
+      getMetadataCandidates: async () => ({ seed: null, items: [] }),
       search: async () => [],
       getRecommendations: async (_id: number, kind: 'movie' | 'tv') =>
         kind === 'tv'

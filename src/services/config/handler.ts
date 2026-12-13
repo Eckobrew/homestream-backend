@@ -22,7 +22,9 @@ async function handleGET(_request: HttpRequest) {
 
   return HttpResponse.json({
     appName: config.appName || 'HomeStream',
+    youtubeEnabled: config.youtubeEnabled !== false,
     hasTmdbKey: isTmdbConfigured,
+    hasTraktClientId: Boolean(config.traktClientId),
     isTmdbConfigured,
     qbittorrentUrl: config.qbittorrentUrl,
     qbittorrentUsername: config.qbittorrentUsername,
@@ -50,6 +52,7 @@ async function handlePOST(request: HttpRequest) {
     if (action === 'save') {
       const saved = saveServerConfig({
         tmdbApiKey: body.tmdbApiKey,
+        traktClientId: body.traktClientId,
         qbittorrentUrl: body.qbittorrentUrl,
         qbittorrentUsername: body.qbittorrentUsername,
         qbittorrentPassword: body.qbittorrentPassword,
@@ -64,6 +67,7 @@ async function handlePOST(request: HttpRequest) {
         success: true,
         config: {
           hasTmdbKey: Boolean(saved.tmdbApiKey),
+          hasTraktClientId: Boolean(saved.traktClientId),
           qbittorrentUrl: saved.qbittorrentUrl,
           hasQbittorrentPassword: Boolean(saved.qbittorrentPassword),
           downloadsPath: saved.downloadsPath,

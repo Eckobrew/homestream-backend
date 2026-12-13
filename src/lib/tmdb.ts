@@ -1,3 +1,5 @@
+import type { TitleEvidence } from './recommendation-enrichment';
+import { providerJson, providerRetainUntil } from './provider-cache';
 import { getServerConfig } from './config';
 import { catalogRequestState } from './request-state';
 import { MediaItem, Season, Episode, CastMember } from '@/types';
@@ -6,6 +8,10 @@ export interface TmdbRawItem {
   id: number;
   title?: string;
   name?: string;
+  original_language?: string;
+  origin_country?: string[];
+  production_countries?: Array<{ iso_3166_1: string }>;
+  keywords?: { keywords?: Array<{ id?: number; name: string }>; results?: Array<{ id?: number; name: string }> };
   overview?: string;
   poster_path?: string | null;
   backdrop_path?: string | null;
@@ -99,28 +105,6 @@ const GENRE_MAP: Record<number, string> = {
   10768: 'War & Politics',
 };
 
-interface CacheEntry<T> {
-  data: T;
-  expiresAt: number;
-}
-
-const cache = new Map<string, CacheEntry<any>>();
-
-function getCached<T>(key: string): T | null {
-  const entry = cache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    cache.delete(key);
-    return null;
-  }
-  return entry.data;
-}
-
-function setCached<T>(key: string, data: T, ttlMs = 15 * 60 * 1000): T {
-  cache.set(key, { data, expiresAt: Date.now() + ttlMs });
-  return data;
-}
-
 export class TmdbClient {
   private apiKey: string;
   private baseUrl = 'https://api.themoviedb.org/3';
@@ -134,7 +118,7 @@ export class TmdbClient {
     return Boolean(this.apiKey);
   }
 
-  private async fetch<T>(endpoint: string, searchParams: Record<string, string | number | undefined> = {}, ttlMs = 15 * 60 * 1000): Promise<T | null> {
+  private async fetch<T>(endpoint: string, searchParams: Record<string, string | number | undefined> = {}, ttlMs = 15 * 60 * 1000, timeoutMs = 10000, priority: 'background' | 'interactive' = /\/(discover|trending|recommendations|similar)(?:\/|$)/.test(endpoint) ? 'background' : 'interactive'): Promise<T | null> {
     if (!this.isConfigured()) return null;
 
     const url = new URL(`${this.baseUrl}${endpoint}`);
@@ -147,26 +131,12 @@ export class TmdbClient {
       }
     }
 
-    const cacheKey = url.toString();
-    const cached = getCached<T>(cacheKey);
-    if (cached) return cached;
-
-    try {
-      const res = await fetch(url.toString(), {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(10000),
-      });
-
-      if (!res.ok) {
-        return null;
-      }
-
-      const data = await res.json();
-      return setCached<T>(cacheKey, data, ttlMs);
-    } catch (err) {
-      console.warn(`[TMDB] Fetch failed for ${endpoint}:`, err);
-      return null;
-    }
+    return providerJson<T>({
+      provider: 'tmdb', credential: this.apiKey,
+      resource: `${endpoint}:${JSON.stringify([...url.searchParams].filter(([name]) => name !== 'api_key').sort())}`,
+      ttlMs, timeoutMs: priority === 'background' ? 25000 : timeoutMs, priority: process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND === '1' ? 'background' : priority,
+      fetch: () => fetch(url.toString(), { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) }),
+    });
   }
 
   async testConnection(): Promise<{ success: boolean; error?: string }> {
@@ -174,14 +144,8 @@ export class TmdbClient {
       return { success: false, error: 'TMDB API key is missing' };
     }
     try {
-      const res = await fetch(`${this.baseUrl}/authentication?api_key=${this.apiKey}`, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) {
-        return { success: false, error: `Invalid TMDB API key (HTTP ${res.status})` };
-      }
-      const data = await res.json();
+      const data = await this.fetch<{success?:boolean;status_message?:string}>('/authentication', {}, 0, 8000, 'interactive');
+      if (!data) return {success:false,error:'TMDB unavailable, invalid credentials or request budget exhausted'};
       return { success: Boolean(data?.success), error: data?.status_message };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Connection to TMDB failed' };
@@ -250,6 +214,9 @@ export class TmdbClient {
     return {
       id: `tmdb-${isTv ? 'tv' : 'movie'}-${raw.id}`,
       title,
+      originalLanguage: raw.original_language,
+      originCountries: raw.origin_country || raw.production_countries?.map(country => country.iso_3166_1),
+      keywords: (raw.keywords?.keywords || raw.keywords?.results)?.map(keyword => keyword.name),
       overview: raw.overview || 'No description available.',
       type: isTv ? 'Series' : 'Movie',
       posterUrl,
@@ -444,18 +411,41 @@ export class TmdbClient {
     return item;
   }
 
-  async getRecommendations(tmdbId: number, type: 'movie' | 'tv' = 'movie'): Promise<MediaItem[]> {
+  async getRecommendations(tmdbId: number, type: 'movie' | 'tv' = 'movie', page = 1): Promise<MediaItem[]> {
     const res = await this.fetch<{ results: TmdbRawItem[] }>(
       `/${type}/${tmdbId}/recommendations`,
-      {},
+      { page },
       60 * 60 * 1000
     );
     return (res?.results || []).map(i => this.mapItem(i, type === 'movie' ? 'Movie' : 'Series'));
   }
 
+  async getSimilar(tmdbId: number, type: 'movie' | 'tv' = 'movie'): Promise<MediaItem[]> {
+    const raw = await this.fetch<{ results: TmdbRawItem[] }>(`/${type}/${tmdbId}/similar`, {}, 6 * 3600000, 1800);
+    return (raw?.results || []).map(item => this.mapItem(item, type === 'movie' ? 'Movie' : 'Series'));
+  }
+
+  async getMetadataCandidates(tmdbId: number, type: 'movie' | 'tv'): Promise<{ seed: MediaItem | null; items: MediaItem[] }> {
+    const raw = await this.fetch<TmdbRawItem>(`/${type}/${tmdbId}`, { append_to_response: 'credits,keywords' }, 24 * 3600000, 1800, 'background');
+    if (!raw) return { seed: null, items: [] };
+    const keywords = (raw.keywords?.keywords || raw.keywords?.results || []).map(keyword => keyword.id).filter((id): id is number => Boolean(id)).slice(0, 4);
+    const people = [...(raw.credits?.crew || []).filter(person => person.job === 'Director'), ...(raw.credits?.cast || [])].slice(0, 3).map(person => person.id);
+    const queries: Array<Record<string, string | number>> = [];
+    if (keywords.length) queries.push({ with_keywords: keywords.join('|') });
+    // TMDB with_people is supported for movie discovery only.
+    if (type === 'movie' && people.length) queries.push({ with_people: people.join('|') });
+    const results = await Promise.all(queries.map(params => this.fetch<{results: TmdbRawItem[]}>(`/discover/${type}`,
+      { ...params, sort_by: 'popularity.desc', 'vote_count.gte': 30 }, 6 * 3600000, 1800)));
+    return { seed: this.mapItem(raw, type === 'movie' ? 'Movie' : 'Series'),
+      items: results.flatMap(result => result?.results || []).filter(item => item.id !== tmdbId).map(item => this.mapItem(item, type === 'movie' ? 'Movie' : 'Series')) };
+  }
+
   async discover(options: {
     type?: 'movie' | 'tv';
     withGenres?: string | number[];
+    withoutGenres?: string | number[];
+    certificationCountry?: string;
+    certificationLte?: string;
     voteAverageGte?: number;
     voteCountGte?: number;
     sortBy?: string;
@@ -474,9 +464,36 @@ export class TmdbClient {
         ? options.withGenres.join(',')
         : options.withGenres;
     }
+    if (options.withoutGenres) {
+      params.without_genres = Array.isArray(options.withoutGenres)
+        ? options.withoutGenres.join(',')
+        : options.withoutGenres;
+    }
+    if (mediaType === 'movie' && options.certificationCountry && options.certificationLte) {
+      params.certification_country = options.certificationCountry;
+      params['certification.lte'] = options.certificationLte;
+    }
 
     const res = await this.fetch<{ results: TmdbRawItem[] }>(`/discover/${mediaType}`, params, 60 * 60 * 1000);
     return (res?.results || []).map(i => this.mapItem(i, mediaType === 'movie' ? 'Movie' : 'Series'));
+  }
+
+  async getRecommendationMetadata(tmdbId: number, type: 'movie' | 'tv', timeoutMs = 10000): Promise<MediaItem | null> {
+    const raw = await this.fetch<TmdbRawItem>(`/${type}/${tmdbId}`, { append_to_response: 'credits,keywords,external_ids' }, 24 * 60 * 60 * 1000, timeoutMs, 'background');
+    return raw ? this.mapItem(raw, type === 'movie' ? 'Movie' : 'Series') : null;
+  }
+
+  async getRecommendationEvidence(tmdbId:number,type:'movie'|'tv'):Promise<TitleEvidence|null> {
+    const raw=await this.fetch<TmdbRawItem & {budget?:number;revenue?:number;external_ids?:{wikidata_id?:string;imdb_id?:string}}>(`/${type}/${tmdbId}`,{append_to_response:'credits,keywords,external_ids'},86400000,1800,'background');
+    if(!raw || raw.id!==tmdbId)return null;
+    return {retainUntil:providerRetainUntil(raw),rating:raw.vote_average,votes:raw.vote_count,budget:raw.budget,revenue:raw.revenue,
+      year:Number((raw.release_date||raw.first_air_date||'').slice(0,4))||undefined,wikidataId:raw.external_ids?.wikidata_id,imdbId:raw.external_ids?.imdb_id};
+  }
+
+  async getArtworkVariants(tmdbId: number, type: 'movie' | 'tv') {
+    type Artwork = { file_path: string; iso_639_1?: string | null; vote_average?: number; width?: number };
+    const raw = await this.fetch<{ posters?: Artwork[]; backdrops?: Artwork[] }>(`/${type}/${tmdbId}/images`, {}, 24 * 60 * 60 * 1000);
+    return { posters: raw?.posters || [], backdrops: raw?.backdrops || [] };
   }
 
   async getMovieCollection(tmdbId: number): Promise<{ name?: string; overview?: string; parts: MediaItem[] } | null> {

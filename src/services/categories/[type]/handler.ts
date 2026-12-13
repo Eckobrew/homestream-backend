@@ -1,3 +1,4 @@
+import { contextFromHeaders } from '@/lib/recommendation-signals';
 import { log } from '@/log';
 import { withParentalControls } from '@/lib/parental-controls';
 import { HttpRequest, HttpResponse } from '@/http';
@@ -166,28 +167,26 @@ async function handleGET(
   const targetUserId = await resolveProfileId(profileId);
   const allItems = listNativeLibraryItems({ type: isMovies ? 'Movie' : 'Series' });
   const recentYear = new Date().getFullYear() - 3;
-  let dynamicRecSection: MediaRowSection | null = null;
+  let dynamicRecSections: MediaRowSection[] = [];
   try {
     const engine = new SmartRecommendationEngine(tmdb);
     const dyn = await Promise.race([
-      engine.getDynamicRecommendations(targetUserId),
-      new Promise<null>((r) => setTimeout(() => r(null), 2500)),
+      engine.getDynamicSections(targetUserId, contextFromHeaders(request.headers)),
+      new Promise<null>((r) => setTimeout(() => r(null), 5000)),
     ]);
     if (dyn) {
-      const recItems = isMovies ? dyn.movies : dyn.tvShows;
-      if (recItems.length > 0) {
-        dynamicRecSection = {
-          id: isMovies ? 'recommended-movies' : 'recommended-tv-shows',
-          title: isMovies ? 'Recommended Movies' : 'Recommended TV Shows',
-          items: recItems,
-        };
+      const type = isMovies ? 'Movie' : 'Series';
+      dynamicRecSections = dyn.map(row => ({ ...row, items: row.items.filter(item => item.type === type) }))
+        .filter(row => row.items.length >= (row.id === 'recommended-for-you' || row.id === 'recommended-movies' || row.id === 'recommended-tv-shows' ? 1 : 3));
+      if (dynamicRecSections.length) {
+        return HttpResponse.json({ type: isMovies ? 'movies' : 'series', sections: dynamicRecSections });
       }
     }
   } catch (err) {
     log.warn('Failed loading dynamic category recommendations:', err);
   }
   const curated: MediaRowSection[] = [
-    ...(dynamicRecSection ? [dynamicRecSection] : []),
+    ...dynamicRecSections,
     {
       id: 'cat-recent',
       title: isMovies ? 'Recent Movie Releases in Your Library' : 'Newer Series in Your Library',

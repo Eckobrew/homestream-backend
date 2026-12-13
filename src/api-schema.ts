@@ -15,10 +15,10 @@ const success = object({ success: boolean, message: text });
 const profile = object({ id, name: text, isKids: boolean, kidsRating: { type:'string',enum:['U','PG','12','15','18'] } });
 const media = object({ id, title: text, type: { type:'string',enum:['Movie','Series','Episode'] } });
 const profilesBody = object({ action: { type:'string',enum:['create','import','delete','select','update'] }, profileId:id, name:{type:'string',minLength:1,maxLength:64}, userIds:list(id), paletteIndex:integer, avatarId:text, mode:{type:'string',enum:['existing','new','native']}, password:text, isKids:boolean, kidsDateOfBirth:text, parentPin:{type:'string',pattern:'^\\d{4,8}$'} });
-const progress = object({ itemId:id, userId:id, positionTicks:integer, isPaused:boolean, isStopped:boolean, isStarted:boolean, action:{type:'string',enum:['startOver','hideContinueWatching']}, recordedAt:integer },['itemId']);
+const progress = object({ itemId:id, userId:id, positionTicks:integer, isPaused:boolean, isStopped:boolean, isStarted:boolean, action:{type:'string',enum:['startOver','hideContinueWatching']}, recordedAt:integer,sessionId:id,recommendation:object({id,rowId:text,artwork:text},['id','rowId']) },['itemId']);
 const request = object({ mediaType:{type:'string',enum:['movie','tv']},mediaId:{...integer,minimum:1}, seasons:{anyOf:[{type:'string',const:'all'},list(integer)]},is4k:boolean,profileId:{type:'integer',minimum:-1,maximum:Number.MAX_SAFE_INTEGER},serverId:integer },['mediaType','mediaId']);
 const login = object({ username:{type:'string',minLength:1,maxLength:200},password:text,action:{type:'string',enum:['login','logout']} });
-const configFields = Object.fromEntries(['appName','qbittorrentUrl','qbittorrentUsername','qbittorrentPassword','bookshelfUrl','bookshelfApiKey','booksPath','downloadsPath','radarrUrl','radarrApiKey','sonarrUrl','sonarrApiKey','tmdbApiKey','url','apiKey','userId','username','password','parentPin'].map(key => [key,text]));
+const configFields = Object.fromEntries(['appName','qbittorrentUrl','qbittorrentUsername','qbittorrentPassword','bookshelfUrl','bookshelfApiKey','booksPath','downloadsPath','radarrUrl','radarrApiKey','sonarrUrl','sonarrApiKey','tmdbApiKey','traktClientId','url','apiKey','userId','username','password','parentPin'].map(key => [key,text]));
 const operations: Operation[] = [];
 function add(path: string, method: string, response: Schema, query: Record<string,Schema> = {}, body?: Schema, extra: Partial<Operation> = {}) {
   operations.push({ path,method,response,query:{userId:id,...query},body,...extra });
@@ -27,7 +27,7 @@ add('auth','GET',object({requiresAuth:boolean,isAuthenticated:boolean,isLocalOrT
 add('auth','POST',success,{},login,{public:true});
 add('config','GET',object(),{},undefined,{responseModel:'PublicConfig'});
 add('config','POST',object({success:boolean,config:object(),error:text}),{action:{type:'string',enum:['save','test-qbittorrent','test-radarr','test-sonarr','test-tmdb']}},object({...configFields,action:text}));
-add('home','GET',object(),{},undefined,{responseModel:'HomeResponse'});
+add('home','GET',object(),{pageSize:natural,cursor:{type:'string',maxLength:512}},undefined,{responseModel:'HomeResponse'});
 add('library/{type}','GET',object(),{search:text,letter:{type:'string',maxLength:1}},undefined,{responseModel:'LibraryResponse'});
 add('categories/{type}','GET',object({type:text,sections:list()}));
 add('media/{id}','GET',object(),{type:{type:'string',enum:['movie','tv']}},undefined,{responseModel:'MediaResponse'});
@@ -48,6 +48,7 @@ add('downloads/manager','POST',object({success:boolean,message:text}),{},object(
 const playbackQuery = { itemId:id, startTimeTicks:natural, forceTranscode:flag, canPlayHevc:flag, receiver:{type:'string',enum:['browser','cast','native-tv']}, videoCodecs:text,audioCodecs:text,videoCapabilities:text,maxWidth:natural,maxHeight:natural, tmdbId:natural, type:text, season:natural, episode:natural, title:text, versionId:id, audioIndex:natural, burnSubtitleIndex:natural };
 add('playback','GET',object(),playbackQuery,undefined,{requiredQuery:['itemId'],responseModel:'PlaybackResponse'});
 add('playback/progress','POST',success,{},progress);
+add('playback/import-netflix','POST',object({success:boolean,totalRows:integer,parsedEntries:integer,matched:integer,imported:integer,skippedStale:integer,dryRun:boolean,matches:list(),unmatched:list(),stored:integer,resolvedEntries:integer,resolvedTitles:integer,distinctTitles:integer,blankRows:integer,unresolvedTitles:list(text),unresolved:list(),moviesMarked:integer,episodesMarked:integer,continueWatchingAdded:integer,continueWatchingSeries:list(text)}),{},object({csv:text,userId:id,dryRun:boolean,continueWatchingLimit:natural},['csv']));
 add('request','GET',object({profiles:list(),defaultProfileId:{type:'integer'}}),{type:{type:'string',enum:['movie','tv']}});
 add('request','POST',success,{},request);
 add('preview-stream','GET',object(),{itemId:id,ticks:natural},undefined,{requiredQuery:['itemId'],binary:true});
@@ -89,7 +90,7 @@ add('music/playlist/track','POST',success,{},object({playlistId:id,trackId:id},[
 add('music/playlist/track','DELETE',success,{playlistId:id,trackId:id},undefined,{requiredQuery:['playlistId','trackId']});
 add('requested','GET',object(),{},undefined,{responseModel:'RequestedResponse'});
 add('integrations','GET',object(),{},undefined,{responseModel:'IntegrationsResponse'});
-add('integrations','POST',object(),{},object({integration:{type:'string',enum:['qbittorrent','slskd','bookshelf','radarr','sonarr','tmdb','spotify']},action:{type:'string',enum:['save','test']},url:text,secret:text,username:text,downloadsPath:text,booksPath:text,musicPath:text,parentPin:text,qualityProfileId:integer,qualityPreference:{type:'string',enum:['mp3-320','flac','any-lossless','mp3-any']}},['integration','action']));
+add('integrations','POST',object(),{},object({integration:{type:'string',enum:['qbittorrent','slskd','bookshelf','radarr','sonarr','tmdb','spotify','trakt','youtube']},action:{type:'string',enum:['save','test']},enabled:boolean,url:text,secret:text,username:text,downloadsPath:text,booksPath:text,musicPath:text,parentPin:text,qualityProfileId:integer,qualityPreference:{type:'string',enum:['mp3-320','flac','any-lossless','mp3-any']}},['integration','action']));
 add('youtube/search','GET',object(),{q:text},undefined,{responseModel:'YouTubeSearchResponse'});
 add('youtube/mix','GET',object({title:text,items:list()}),{listId:text,seedId:id,profileId:id},undefined,{requiredQuery:['listId']});
 add('youtube/stream','GET',object(),{videoId:id},undefined,{requiredQuery:['videoId'],responseModel:'YouTubeStreamResponse'});
@@ -121,6 +122,8 @@ add('cast-bridge/devices','GET',object({devices:list()}));
 add('cast-bridge/status','GET',object(),{deviceId:text});
 add('cast-bridge/load','POST',object(),{},object({deviceId:text,mediaUrl:text,contentType:text,title:text,subtitle:text,artworkUrl:text,startPositionSeconds:{type:'number',minimum:0}},['deviceId','mediaUrl']));
 add('cast-bridge/control','POST',object(),{},object({deviceId:text,action:text,positionSeconds:{type:'number',minimum:0},volume:{type:'number',minimum:0,maximum:1},muted:boolean},['deviceId','action']));
+add('recommendations','GET',object(),{userId:id,metrics:flag});
+add('recommendations','POST',success,{userId:id},object({action:{type:'string',enum:['rating','events','presentation','setup','setupDone','reset']},item:media,rating:{type:'integer',minimum:-1,maximum:2},onboarding:boolean,items:{type:'array',maxItems:12,items:media},events:{type:'array',maxItems:32,items:object()}},['action']));
 add('watchlist','GET',object({items:list()}));
 add('watchlist','POST',object({success:boolean,item:object(),items:list()}),{},object({itemId:id,title:text,type:text,posterUrl:text,year:integer},['itemId','title']));
 add('watchlist','DELETE',object({success:boolean,items:list()}),{itemId:id},undefined,{requiredQuery:['itemId']});
@@ -131,7 +134,7 @@ add('collections','GET',object({collections:list()}));
 add('collections','POST',object({success:boolean,collection:object(),collections:list()}),{},object({action:text,name:text,description:text,isShared:boolean,collectionId:id,itemId:id}));
 add('collections','DELETE',object({success:boolean,collections:list()}),{id:id},undefined,{requiredQuery:['id']});
 export const webOperations = operations;
-const shared = ['integrations','requested','watchlist','profile-prefs','collections','music','music/album','music/artwork','music/stream','music/download','music/import-status','music/request','music/profile-album','music/playlists','music/playlists/import','music/playlists/import-spotify','music/playlists/import-exportify','music/playlist','music/playlist/track','youtube/search','youtube/mix','youtube/stream','youtube/stream-video','youtube/progress','youtube/continue-watching','youtube/auth','youtube/recommendations','youtube/download','youtube/subscriptions','youtube/subscriptions/check','youtube/queue','youtube/archive','youtube/stream-local','youtube/thumbnail','sessions','sessions/heartbeat','sessions/command','sessions/commands','home','library/{type}','categories/{type}','media/{id}','media/{id}/recommendations','search','downloads','downloads/manager','playback','request','subtitles','trailer','stream/torrent'];
+const shared = ['recommendations','integrations','requested','watchlist','profile-prefs','collections','music','music/album','music/artwork','music/stream','music/download','music/import-status','music/request','music/profile-album','music/playlists','music/playlists/import','music/playlists/import-spotify','music/playlists/import-exportify','music/playlist','music/playlist/track','youtube/search','youtube/mix','youtube/stream','youtube/stream-video','youtube/progress','youtube/continue-watching','youtube/auth','youtube/recommendations','youtube/download','youtube/subscriptions','youtube/subscriptions/check','youtube/queue','youtube/archive','youtube/stream-local','youtube/thumbnail','sessions','sessions/heartbeat','sessions/command','sessions/commands','home','library/{type}','categories/{type}','media/{id}','media/{id}/recommendations','search','downloads','downloads/manager','playback','request','subtitles','trailer','stream/torrent'];
 export const mobileOperations: Operation[] = operations.filter(({ path }) =>
   shared.includes(path) || path === 'native/stream' || path === 'native/library' || path === 'syncplay' || path === 'accounts'
     || path === 'books' || path.startsWith('books/')

@@ -1,0 +1,27 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { enqueueFeedBuild, claimFeedBuild, finishFeedBuild, readFeedBuild, latestFeedBuild } from '@/lib/recommendation-jobs';
+import { stateDatabase, closeStateDatabases } from '@/state/database';
+test('jobs deduplicate, survive reopen and fence stale worker completions', () => {
+  process.env.DATA_DIR=mkdtempSync(join(tmpdir(),'recommendation-jobs-'));
+  const id=enqueueFeedBuild('nathan',{});
+  assert.equal(enqueueFeedBuild('nathan',{}),id);
+  const job=claimFeedBuild()!;
+  assert.equal(job.id,id); assert.equal(claimFeedBuild(),undefined);
+  stateDatabase().prepare('UPDATE recommendation_jobs SET lease_until=0 WHERE id=?').run(id);
+  const replacement=claimFeedBuild()!;
+  finishFeedBuild(id,job.lease,{sections:[],isDemoMode:true});
+  assert.equal(readFeedBuild(id),undefined);
+  finishFeedBuild(id,replacement.lease,{sections:[],isDemoMode:false});
+  closeStateDatabases();
+  assert.equal(readFeedBuild(id)?.isDemoMode,false);
+  assert.equal(latestFeedBuild('nathan',{})?.isDemoMode,false);
+  assert.equal(latestFeedBuild('another-profile',{}),undefined);
+  assert.equal(latestFeedBuild('nathan',{'accept-language':'fr'}),undefined);
+  stateDatabase().prepare('UPDATE recommendation_jobs SET created=? WHERE id=?').run(Date.now()-600000,id);
+  assert.equal(latestFeedBuild('nathan',{},300000),undefined);
+  assert.ok(latestFeedBuild('nathan',{}));
+});

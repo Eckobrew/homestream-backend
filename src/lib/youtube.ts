@@ -1,3 +1,4 @@
+import { getServerConfig } from './config';
 import { stateDatabase } from '@/state/database';
 import { log } from '@/log';
 import { spawn } from 'node:child_process';
@@ -1016,6 +1017,7 @@ export async function fetchChannelLatestVideos(channelId: string, limit = 5): Pr
  * Polls all channels with autoDownload enabled
  */
 export async function pollAllSubscribedChannels(profileId?: string): Promise<void> {
+  if (getServerConfig().youtubeEnabled === false) return;
   ensureYouTubeTables();
   const db = stateDatabase();
   const rows = profileId
@@ -1141,6 +1143,7 @@ export function cancelDownload(videoId: string, profileId = 'default'): boolean 
  * Background worker that pulls from queue and runs yt-dlp
  */
 export function processNextDownload(): void {
+  if (getServerConfig().youtubeEnabled === false) return;
   if (activeDownloadProc) return; // Concurrency limit: 1 at a time to prevent CPU / disk starvation
 
   ensureYouTubeTables();

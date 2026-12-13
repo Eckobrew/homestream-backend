@@ -1,3 +1,4 @@
+import { getServerConfig } from '@/lib/config';
 import { streamLocalFile } from '@/media/local-file';
 import { HttpRequest, HttpResponse } from '@/http';
 import { withParentalControls } from '@/lib/parental-controls';
@@ -61,6 +62,8 @@ function resolveYouTubeProfileId(request: HttpRequest, body?: Record<string, unk
 }
 
 async function handleGET(request: HttpRequest) {
+  // Trailer playback and shared thumbnails remain available when the browsing hub is off.
+  if (getServerConfig().youtubeEnabled === false && !/youtube\/(stream-video|thumbnail)$/.test(request.nextUrl.pathname)) return HttpResponse.json({ error: 'YouTube section is disabled' }, { status: 403 });
   const pathname = request.nextUrl.pathname;
   const route = pathname.replace(/^\/api\/(?:mobile\/v1\/|v1\/)?/, '');
 
@@ -222,6 +225,8 @@ async function handleGET(request: HttpRequest) {
 }
 
 async function handlePOST(request: HttpRequest) {
+  // Trailer playback and shared thumbnails remain available when the browsing hub is off.
+  if (getServerConfig().youtubeEnabled === false && !/youtube\/(stream-video|thumbnail)$/.test(request.nextUrl.pathname)) return HttpResponse.json({ error: 'YouTube section is disabled' }, { status: 403 });
   const pathname = request.nextUrl.pathname;
   const route = pathname.replace(/^\/api\/(?:mobile\/v1\/|v1\/)?/, '');
 
@@ -313,6 +318,8 @@ async function handlePOST(request: HttpRequest) {
 }
 
 async function handlePUT(request: HttpRequest) {
+  // Trailer playback and shared thumbnails remain available when the browsing hub is off.
+  if (getServerConfig().youtubeEnabled === false && !/youtube\/(stream-video|thumbnail)$/.test(request.nextUrl.pathname)) return HttpResponse.json({ error: 'YouTube section is disabled' }, { status: 403 });
   const pathname = request.nextUrl.pathname;
   const route = pathname.replace(/^\/api\/(?:mobile\/v1\/|v1\/)?/, '');
 
@@ -338,6 +345,8 @@ async function handlePUT(request: HttpRequest) {
 }
 
 async function handleDELETE(request: HttpRequest) {
+  // Trailer playback and shared thumbnails remain available when the browsing hub is off.
+  if (getServerConfig().youtubeEnabled === false && !/youtube\/(stream-video|thumbnail)$/.test(request.nextUrl.pathname)) return HttpResponse.json({ error: 'YouTube section is disabled' }, { status: 403 });
   const pathname = request.nextUrl.pathname;
   const route = pathname.replace(/^\/api\/(?:mobile\/v1\/|v1\/)?/, '');
 

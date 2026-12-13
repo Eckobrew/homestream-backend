@@ -1,4 +1,5 @@
 import path from 'path';
+import { isInternalTorrentSourceRequest } from '@/authenticate';
 import { peerIdentity, headers } from '@/request-context';
 import { HttpRequest, HttpResponse } from '@/http';
 import { getHomeflixProfiles } from './profiles';
@@ -50,7 +51,7 @@ export async function activeProfile(request: HttpRequest): Promise<UserProfile |
     return chosen || null;
   }
   const peer = peerIdentity();
-  if (request.nextUrl.pathname.endsWith('/stream/torrent') && request.nextUrl.searchParams.get('source') === '1' && peer?.direct && ['127.0.0.1', '::1'].includes(peer.socketIp)) {
+  if (isInternalTorrentSourceRequest(request) || (request.nextUrl.pathname.endsWith('/stream/torrent') && request.nextUrl.searchParams.get('source') === '1' && peer?.direct && ['127.0.0.1', '::1'].includes(peer.socketIp))) {
     return null;
   }
   if (kids.length) throw new ParentalDenied('Use a paired device and select a profile');

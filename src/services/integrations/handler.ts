@@ -1,3 +1,5 @@
+import { processNextDownload } from '@/lib/youtube';
+import { TraktSuggestions } from '@/lib/trakt';
 import { HttpRequest, HttpResponse } from '@/http';
 import { getServerConfig, saveServerConfig } from '@/lib/config';
 import { QBittorrentClient } from '@/lib/qbittorrent';
@@ -10,6 +12,7 @@ import { withParentalControls } from '@/lib/parental-controls';
 
 const fields = {
   tmdb: ['', 'tmdbApiKey'],
+  trakt: ['', 'traktClientId'],
   radarr: ['radarrUrl', 'radarrApiKey'],
   sonarr: ['sonarrUrl', 'sonarrApiKey'],
   qbittorrent: ['qbittorrentUrl', 'qbittorrentPassword'],
@@ -27,11 +30,13 @@ async function get(_r: HttpRequest) {
     c.sonarrUrl && c.sonarrApiKey ? new SonarrClient(c.sonarrUrl, c.sonarrApiKey).getQualityProfiles() : Promise.resolve([]),
   ]);
   return HttpResponse.json({
+    features: { youtubeEnabled: c.youtubeEnabled !== false },
     integrations: Object.entries(fields).map(([id, [urlField, keyField]]) => {
       const isTmdb = id === 'tmdb';
+      const isTrakt = id === 'trakt';
       const isSpotify = id === 'spotify';
-      const url = isTmdb ? 'https://api.themoviedb.org/3' : isSpotify ? c.spotifyClientId || '' : (c as any)[urlField] || '';
-      const configured = isTmdb
+      const url = isTrakt ? 'https://api.trakt.tv' : isTmdb ? 'https://api.themoviedb.org/3' : isSpotify ? c.spotifyClientId || '' : (c as any)[urlField] || '';
+      const configured = isTrakt ? Boolean(c.traktClientId) && c.traktEnabled !== false : isTmdb
         ? Boolean(c.tmdbApiKey)
         : isSpotify
           ? Boolean(c.spotifyClientId && c.spotifyClientSecret)
@@ -43,6 +48,7 @@ async function get(_r: HttpRequest) {
         : id === 'qbittorrent' ? 'qBittorrent'
         : id === 'radarr' ? 'Radarr'
         : id === 'sonarr' ? 'Sonarr'
+        : id === 'trakt' ? 'Trakt Recommendations'
         : id === 'tmdb' ? 'TMDB'
         : 'Spotify (Optional Client ID & Secret)';
       return {
@@ -51,6 +57,7 @@ async function get(_r: HttpRequest) {
         url,
         configured,
         credentialSet,
+        ...(isTrakt ? { enabled: c.traktEnabled !== false } : {}),
         ...(id === 'qbittorrent' ? { username: c.qbittorrentUsername || '' } : {}),
         ...(id === 'radarr' ? { qualityProfileId: c.radarrQualityProfileId || 1, qualityProfiles: radarrProfiles } : {}),
         ...(id === 'sonarr' ? { qualityProfileId: c.sonarrQualityProfileId || 1, qualityProfiles: sonarrProfiles } : {}),
@@ -65,6 +72,12 @@ async function get(_r: HttpRequest) {
 
 async function post(r: HttpRequest) {
   const body = await r.json().catch(() => null);
+  if (body?.integration === 'youtube' && body.action === 'save') {
+    if (typeof body.enabled !== 'boolean') return HttpResponse.json({ error: 'YouTube enabled must be a boolean' }, { status: 400 });
+    saveServerConfig({ youtubeEnabled: body.enabled });
+    if (body.enabled) processNextDownload();
+    return HttpResponse.json({ success: true, features: { youtubeEnabled: body.enabled } });
+  }
   if (!body || !Object.hasOwn(fields, body.integration) || !['save', 'test'].includes(body.action)) {
     return HttpResponse.json({ error: 'Choose a supported integration and action' }, { status: 400 });
   }
@@ -72,7 +85,7 @@ async function post(r: HttpRequest) {
   const [urlField, secretField] = fields[id];
   const c = getServerConfig();
   const url = typeof body.url === 'string' ? body.url.trim().replace(/\/+$/, '') : (c as any)[urlField] || '';
-  if (url && id !== 'tmdb' && id !== 'spotify') {
+  if (url && id !== 'tmdb' && id !== 'trakt' && id !== 'spotify') {
     try {
       const u = new URL(url);
       if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash) throw Error();
@@ -85,13 +98,14 @@ async function post(r: HttpRequest) {
   }
   const secret = body.secret || (c as any)[secretField] || '';
   const username = typeof body.username === 'string' ? body.username : c.qbittorrentUsername || '';
-  if (body.action === 'test' && !url && id !== 'tmdb' && id !== 'spotify') {
+  if (body.action === 'test' && !url && id !== 'tmdb' && id !== 'trakt' && id !== 'spotify') {
     return HttpResponse.json({ error: 'Enter a server URL before testing' }, { status: 400 });
   }
   if (body.action === 'test') {
     try {
       let result: any;
-      if (id === 'tmdb') result = await new TmdbClient(secret).testConnection();
+      if (id === 'trakt') result = await new TraktSuggestions(secret).testConnection();
+      else if (id === 'tmdb') result = await new TmdbClient(secret).testConnection();
       else if (id === 'qbittorrent') result = await new QBittorrentClient(url, username, secret).testConnection();
       else if (id === 'radarr') result = await new RadarrClient(url, secret).testConnection();
       else if (id === 'sonarr') result = await new SonarrClient(url, secret).testConnection();
@@ -103,7 +117,11 @@ async function post(r: HttpRequest) {
       return HttpResponse.json({ success: false, error: 'Connection failed. Check the URL, credential and upstream service.' }, { status: 502 });
     }
   }
-  const patch: Record<string, string | number> = {};
+  const patch: Record<string, string | number | boolean> = {};
+  if (id === 'trakt' && body.enabled !== undefined) {
+    if (typeof body.enabled !== 'boolean') return HttpResponse.json({ error: 'Enabled must be a boolean' }, { status: 400 });
+    patch.traktEnabled = body.enabled;
+  }
   if (id === 'spotify') {
     if (body.url !== undefined) patch.spotifyClientId = body.url.trim();
     if (body.secret) patch.spotifyClientSecret = body.secret;
