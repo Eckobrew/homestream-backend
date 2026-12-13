@@ -44,8 +44,8 @@ export const DEFAULT_AUTO_REQUEST_SETTINGS: AutoRequestSettings = {
   moviePrefetchEnabled: true,
   tvEpisodeThreshold: 2,
   tvNextSeasonLead: 2,
-  maxMoviesPerDay: 1,
-  maxAutoManagedMovies: 5,
+  maxMoviesPerDay: 50,
+  maxAutoManagedMovies: 50,
   maxAutoManagedSeasons: 10,
   storageBudgetGb: 200,
   movieStorageBudgetGb: 40,
@@ -208,8 +208,8 @@ export function getAutoRequestSettings(): AutoRequestSettings {
     moviePrefetchEnabled: typeof saved.moviePrefetchEnabled === 'boolean' ? saved.moviePrefetchEnabled : DEFAULT_AUTO_REQUEST_SETTINGS.moviePrefetchEnabled,
     tvEpisodeThreshold: clampNum(saved.tvEpisodeThreshold, DEFAULT_AUTO_REQUEST_SETTINGS.tvEpisodeThreshold, 1, 10),
     tvNextSeasonLead: clampNum(saved.tvNextSeasonLead, DEFAULT_AUTO_REQUEST_SETTINGS.tvNextSeasonLead, 1, 5),
-    maxMoviesPerDay: clampNum(saved.maxMoviesPerDay, DEFAULT_AUTO_REQUEST_SETTINGS.maxMoviesPerDay, 0, 5),
-    maxAutoManagedMovies: clampNum(saved.maxAutoManagedMovies, DEFAULT_AUTO_REQUEST_SETTINGS.maxAutoManagedMovies, 0, 20),
+    maxMoviesPerDay: clampNum(saved.maxMoviesPerDay, DEFAULT_AUTO_REQUEST_SETTINGS.maxMoviesPerDay, 0, 100),
+    maxAutoManagedMovies: clampNum(saved.maxAutoManagedMovies, DEFAULT_AUTO_REQUEST_SETTINGS.maxAutoManagedMovies, 0, 100),
     maxAutoManagedSeasons: clampNum(saved.maxAutoManagedSeasons, DEFAULT_AUTO_REQUEST_SETTINGS.maxAutoManagedSeasons, 0, 30),
     storageBudgetGb: clampNum(saved.storageBudgetGb, DEFAULT_AUTO_REQUEST_SETTINGS.storageBudgetGb, 20, 4000),
     movieStorageBudgetGb: clampNum(saved.movieStorageBudgetGb, DEFAULT_AUTO_REQUEST_SETTINGS.movieStorageBudgetGb, 0, 500),
@@ -235,8 +235,8 @@ export function saveAutoRequestSettings(patch: Partial<AutoRequestSettings>): Au
     ...(typeof patch.moviePrefetchEnabled === 'boolean' ? { moviePrefetchEnabled: patch.moviePrefetchEnabled } : {}),
     ...(patch.tvEpisodeThreshold !== undefined ? { tvEpisodeThreshold: clampNum(patch.tvEpisodeThreshold, current.tvEpisodeThreshold, 1, 10) } : {}),
     ...(patch.tvNextSeasonLead !== undefined ? { tvNextSeasonLead: clampNum(patch.tvNextSeasonLead, current.tvNextSeasonLead, 1, 5) } : {}),
-    ...(patch.maxMoviesPerDay !== undefined ? { maxMoviesPerDay: clampNum(patch.maxMoviesPerDay, current.maxMoviesPerDay, 0, 5) } : {}),
-    ...(patch.maxAutoManagedMovies !== undefined ? { maxAutoManagedMovies: clampNum(patch.maxAutoManagedMovies, current.maxAutoManagedMovies, 0, 20) } : {}),
+    ...(patch.maxMoviesPerDay !== undefined ? { maxMoviesPerDay: clampNum(patch.maxMoviesPerDay, current.maxMoviesPerDay, 0, 100) } : {}),
+    ...(patch.maxAutoManagedMovies !== undefined ? { maxAutoManagedMovies: clampNum(patch.maxAutoManagedMovies, current.maxAutoManagedMovies, 0, 100) } : {}),
     ...(patch.maxAutoManagedSeasons !== undefined ? { maxAutoManagedSeasons: clampNum(patch.maxAutoManagedSeasons, current.maxAutoManagedSeasons, 0, 30) } : {}),
     ...(patch.storageBudgetGb !== undefined ? { storageBudgetGb: clampNum(patch.storageBudgetGb, current.storageBudgetGb, 20, 4000) } : {}),
     ...(patch.movieStorageBudgetGb !== undefined ? { movieStorageBudgetGb: clampNum(patch.movieStorageBudgetGb, current.movieStorageBudgetGb, 0, 500) } : {}),
@@ -645,7 +645,9 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
     const disk = await (deps.getDiskSpace || measureMediaDiskSpace)();
     const active = listAutoManagedMedia().filter(i => i.state !== 'evicted');
     const totalAutoBytes = active.reduce((sum, i) => sum + i.sizeBytes, 0);
-    const movieAutoBytes = active.filter(i => i.mediaType === 'movie').reduce((sum, i) => sum + i.sizeBytes, 0);
+    const movieAutoBytes = active
+      .filter(i => i.mediaType === 'movie')
+      .reduce((sum, i) => sum + (i.sizeBytes > 0 ? i.sizeBytes : (i.state === 'requested' ? 4 * GIB : 0)), 0);
 
     if (disk.totalBytes > 0 && disk.freeBytes < settings.minFreeSpaceGb * GIB) {
       observeRecommendation('auto-request', 'disk-floor', performance.now() - started);
