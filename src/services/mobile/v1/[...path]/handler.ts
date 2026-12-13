@@ -1,5 +1,6 @@
 import { getStreamResumeItems } from '@/lib/stream-progress';
 import * as recommendationsService from '@/services/recommendations/handler';
+import * as autoRequestsService from '@/services/auto-requests/handler';
 import * as integrationsService from '@/services/integrations/handler';
 import * as musicService from '@/services/music/handler';
 import * as booksService from '@/services/books/handler';
@@ -417,6 +418,7 @@ async function dispatchContent(request: HttpRequest, context: Context) {
   }
   if (route === 'syncplay') return get ? syncplayService.GET(request) : syncplayService.POST(request);
   if (route === 'recommendations') return get ? recommendationsService.GET(request) : recommendationsService.POST(request);
+  if (route === 'auto-requests') return get ? autoRequestsService.GET(request) : autoRequestsService.POST(request);
   if (route === 'watchlist') {
     if (request.method === 'DELETE') return watchlistService.DELETE(request);
     return get ? watchlistService.GET(request) : watchlistService.POST(request);

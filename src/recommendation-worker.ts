@@ -1,5 +1,6 @@
 import {observeRecommendation,workerHeartbeat} from './lib/recommendation-observability';
 import { warmFeedArtwork, pruneArtworkCache, stopArtworkWarmup } from './lib/artwork-cache';
+import { runAutoRequestCycle } from './lib/auto-requests';
 import { warmEnrichmentStep } from './lib/recommendation-enrichment';
 import { processPendingOnlineNegatives } from './lib/recommendation-online-ranker';
 import { warmSemanticStep } from './lib/recommendation-semantic';
@@ -11,11 +12,16 @@ import { closeStateDatabases } from './state/database';
 process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND = '1';
 let lastHeartbeat=0;
 let lastCleanup = 0;
+let lastAutoRequest = 0;
 let stopping = false;
 for (const signal of ['SIGTERM','SIGINT']) process.once(signal, () => { stopping = true; void stopArtworkWarmup(); });
 while (!stopping) {
   try {
     if (Date.now()-lastCleanup > 60000) { pruneProviderCache(); await pruneArtworkCache(); processPendingOnlineNegatives(); lastCleanup=Date.now(); }
+    if (!stopping && Date.now()-lastAutoRequest > 15 * 60000) {
+      lastAutoRequest = Date.now();
+      await runAutoRequestCycle().catch(() => {});
+    }
     if(Date.now()-lastHeartbeat>15000){workerHeartbeat();lastHeartbeat=Date.now();}
     const job = claimFeedBuild();
     if (!job) {

@@ -24,6 +24,8 @@ function add(path: string, method: string, response: Schema, query: Record<strin
   operations.push({ path,method,response,query:{userId:id,...query},body,...extra });
 }
 add('auth','GET',object({requiresAuth:boolean,isAuthenticated:boolean,isLocalOrTailscale:boolean,canManageIntegrations:boolean,users:list(profile)}),{action:{type:'string',enum:['users']}},undefined,{public:true});
+add('auto-requests','GET',object());
+add('auto-requests','POST',object(),{},object({action:text,settings:object(),mediaKey:text},['action']));
 add('auth','POST',success,{},login,{public:true});
 add('config','GET',object(),{},undefined,{responseModel:'PublicConfig'});
 add('config','POST',object({success:boolean,config:object(),error:text}),{action:{type:'string',enum:['save','test-qbittorrent','test-radarr','test-sonarr','test-tmdb']}},object({...configFields,action:text}));
@@ -134,7 +136,7 @@ add('collections','GET',object({collections:list()}));
 add('collections','POST',object({success:boolean,collection:object(),collections:list()}),{},object({action:text,name:text,description:text,isShared:boolean,collectionId:id,itemId:id}));
 add('collections','DELETE',object({success:boolean,collections:list()}),{id:id},undefined,{requiredQuery:['id']});
 export const webOperations = operations;
-const shared = ['recommendations','integrations','requested','watchlist','profile-prefs','collections','music','music/album','music/artwork','music/stream','music/download','music/import-status','music/request','music/profile-album','music/playlists','music/playlists/import','music/playlists/import-spotify','music/playlists/import-exportify','music/playlist','music/playlist/track','youtube/search','youtube/mix','youtube/stream','youtube/stream-video','youtube/progress','youtube/continue-watching','youtube/auth','youtube/recommendations','youtube/download','youtube/subscriptions','youtube/subscriptions/check','youtube/queue','youtube/archive','youtube/stream-local','youtube/thumbnail','sessions','sessions/heartbeat','sessions/command','sessions/commands','home','library/{type}','categories/{type}','media/{id}','media/{id}/recommendations','search','downloads','downloads/manager','playback','request','subtitles','trailer','stream/torrent'];
+const shared = ['recommendations','auto-requests','integrations','requested','watchlist','profile-prefs','collections','music','music/album','music/artwork','music/stream','music/download','music/import-status','music/request','music/profile-album','music/playlists','music/playlists/import','music/playlists/import-spotify','music/playlists/import-exportify','music/playlist','music/playlist/track','youtube/search','youtube/mix','youtube/stream','youtube/stream-video','youtube/progress','youtube/continue-watching','youtube/auth','youtube/recommendations','youtube/download','youtube/subscriptions','youtube/subscriptions/check','youtube/queue','youtube/archive','youtube/stream-local','youtube/thumbnail','sessions','sessions/heartbeat','sessions/command','sessions/commands','home','library/{type}','categories/{type}','media/{id}','media/{id}/recommendations','search','downloads','downloads/manager','playback','request','subtitles','trailer','stream/torrent'];
 export const mobileOperations: Operation[] = operations.filter(({ path }) =>
   shared.includes(path) || path === 'native/stream' || path === 'native/library' || path === 'syncplay' || path === 'accounts'
     || path === 'books' || path.startsWith('books/')

@@ -1,4 +1,7 @@
 import { rememberPlaybackAvailability } from '@/lib/playback-availability';
+import { findDownloadedNativeFile } from '@/lib/auto-requests';
+import { streamLocalFile } from '@/media/local-file';
+import fs from 'node:fs';
 import { internalTorrentSourceHeaders } from '@/authenticate';
 import { castStreamResponse } from '@/lib/cast-stream';
 import { videoEncodeSlotsFromStreams } from '@/media/encode-capacity';
@@ -54,6 +57,93 @@ async function handleGET(request: HttpRequest) {
 
     const availabilityTarget = tmdbIdParam && /^\d+$/.test(tmdbIdParam) ? typeParam === 'movie' ? `movie:${Number(tmdbIdParam)}` : `tv:${Number(tmdbIdParam)}:${Number(seasonParam) || 1}:${Number(episodeParam) || 1}` : undefined;
     let torrentSource: string | Buffer | null = magnetParam || null;
+
+    // Cleanly swap over to downloaded local content if Radarr/Sonarr finished downloading
+    // mid-stream (e.g. on next episode) without spinning up a torrent.
+    if (!torrentSource && !sourceParam && tmdbIdParam && /^\d+$/.test(tmdbIdParam)) {
+      const localMedia = findDownloadedNativeFile(
+        Number(tmdbIdParam),
+        typeParam === 'movie' ? 'movie' : 'tv',
+        seasonParam ? parseInt(seasonParam, 10) : 1,
+        episodeParam ? parseInt(episodeParam, 10) : 1,
+      );
+      if (localMedia) {
+        if (availabilityTarget) rememberPlaybackAvailability(availabilityTarget, 'playable', 'Swapped to downloaded local file');
+        if (probeParam) {
+          const dur = localMedia.durationSeconds || await probeDuration(localMedia.filePath);
+          return HttpResponse.json({ durationSeconds: dur, source: 'native-local' });
+        }
+        const localExt = path.extname(localMedia.filePath).toLowerCase();
+        const localTypes: Record<string, string> = {
+          '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.ts': 'video/mp2t', '.avi': 'video/x-msvideo', '.mov': 'video/quicktime',
+        };
+        const localMime = localTypes[localExt] || 'video/mp4';
+        const localNativeReq = searchParams.get('native') === '1' && !forceTranscode && startSec === 0;
+        const serveDirectLocal = () => {
+          const resp = streamLocalFile(request, localMedia.filePath, fs.statSync(localMedia.filePath).size, localMime);
+          resp.headers.set('X-HomeStream-Source', 'native-local');
+          return resp;
+        };
+        if (localNativeReq) return serveDirectLocal();
+        const localVideo = await probeStreamVideo(localMedia.filePath);
+        if (searchParams.get('receiver') === 'cast') return castStreamResponse(request, localMedia.filePath, localVideo);
+        if (startSec === 0 && canDirectStreamSource(localVideo, searchParams, localExt)) return serveDirectLocal();
+        if (request.method === 'HEAD') {
+          return new HttpResponse(null, {
+            status: 200,
+            headers: {
+              'Content-Type': 'video/mp4', 'Cache-Control': 'no-cache, no-store, must-revalidate',
+              Connection: 'keep-alive', 'X-HomeStream-Source': 'native-local',
+            },
+          });
+        }
+        const localQuery = new URLSearchParams(searchParams);
+        if (startSec > 0) localQuery.set('forceTranscode', 'true');
+        const localStrategy = streamVideoStrategy(localVideo, localQuery);
+        const localArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
+        if (startSec > 0) localArgs.push('-ss', startSec.toString());
+        localArgs.push('-i', localMedia.filePath, '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn');
+        localArgs.push(...localStrategy.args, ...streamAudioArguments(localVideo, localQuery));
+        localArgs.push('-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1');
+        let localProc: ReturnType<typeof startConversion>;
+        try {
+          localProc = startConversion(await prepareHardwareEncoding(localArgs, getMediaEngineSettings()), request.signal, 'ffmpeg', videoEncodeSlotsFromStreams(JSON.stringify(localVideo ? [localVideo] : [])));
+        } catch (error) {
+          if (error instanceof ConversionCapacityError) {
+            return HttpResponse.json({ error: 'Server is busy converting other streams. Try again shortly.' }, { status: 503, headers: { 'Retry-After': '5' } });
+          }
+          throw error;
+        }
+        const localStream = new ReadableStream({
+          start(controller) {
+            localProc.once('error', err => { try { controller.error(err); } catch {} });
+            localProc.stdout.on('data', chunk => {
+              try {
+                controller.enqueue(chunk);
+                if (controller.desiredSize !== null && controller.desiredSize <= 0) localProc.stdout.pause();
+              } catch {}
+            });
+            localProc.once('close', code => {
+              try {
+                if (code === 0) controller.close();
+                else controller.error(new Error('Local file stream conversion interrupted'));
+              } catch {}
+            });
+            localProc.stdout.on('error', err => { try { controller.error(err); } catch {} });
+            request.signal.addEventListener('abort', () => { try { localProc.kill('SIGKILL'); } catch {} });
+          },
+          pull() { localProc.stdout.resume(); },
+          cancel() { try { localProc.kill('SIGKILL'); } catch {} },
+        });
+        return new HttpResponse(localStream, {
+          status: 200,
+          headers: {
+            'Content-Type': 'video/mp4', 'Cache-Control': 'no-cache, no-store, must-revalidate',
+            Connection: 'keep-alive', 'X-HomeStream-Source': 'native-local',
+          },
+        });
+      }
+    }
 
     // Share release lookup between browser playback, duration probing and retries.
     if (!torrentSource && tmdbIdParam) {

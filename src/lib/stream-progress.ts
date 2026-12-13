@@ -1,6 +1,7 @@
 import { stateDatabase } from '@/state/database';
 import { TmdbClient } from './tmdb';
 import { catalogRequestState } from './request-state';
+import { findDownloadedNativeFile } from './auto-requests';
 import type { MediaItem } from '@/types';
 
 const progressDatabases = new WeakSet<ReturnType<typeof stateDatabase>>();
@@ -169,8 +170,22 @@ export async function getStreamResumeItems(profileId = 'default', limit = 15, hy
     if (!item) continue;
     const duration = row.duration_ticks || item.totalDurationTicks || (item.durationMinutes || 0) * 60 * 10000000;
     if (duration > 0 && row.position_ticks >= duration * 0.95) continue;
-    result.push({ ...item, ...catalogRequestState(item.type === 'Movie' ? 'movie' : 'tv', Number(item.tmdbId)), playbackPositionTicks: row.position_ticks, totalDurationTicks: duration || undefined,
-      progressPercent: duration > 0 ? Math.max(1, Math.min(94, Math.round(row.position_ticks / duration * 100))) : 1 });
+    const localFile = item.tmdbId
+      ? findDownloadedNativeFile(Number(item.tmdbId), item.type === 'Movie' ? 'movie' : 'tv', item.seasonNumber, item.episodeNumber)
+      : null;
+    result.push({
+      ...item,
+      ...catalogRequestState(item.type === 'Movie' ? 'movie' : 'tv', Number(item.tmdbId)),
+      ...(localFile ? {
+        nativeId: localFile.itemId,
+        source: 'native' as const,
+        status: 'available' as const,
+        videoStreamUrl: `/api/native/stream?fileId=${encodeURIComponent(localFile.fileId)}`,
+      } : {}),
+      playbackPositionTicks: row.position_ticks,
+      totalDurationTicks: duration || undefined,
+      progressPercent: duration > 0 ? Math.max(1, Math.min(94, Math.round(row.position_ticks / duration * 100))) : 1,
+    });
     if (result.length >= limit) break;
   }
   return result;

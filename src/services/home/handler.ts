@@ -8,6 +8,20 @@ import { contentKey, popularHouseholdKeys, recommendationSignals, contextFromHea
 import { upstreamFailures } from '@/upstream';
 import { getServerConfig } from '@/lib/config';
 import { getStreamResumeItems } from '@/lib/stream-progress';
+function mergeResumeItems(nativeItems: MediaItem[], streamItems: MediaItem[]): MediaItem[] {
+  const seen = new Set<string>();
+  const keyFor = (item: MediaItem) => item.tmdbId
+    ? `${item.type === 'Movie' ? 'movie' : 'tv'}:${item.tmdbId}:${item.seasonNumber || 0}:${item.episodeNumber || 0}`
+    : item.id;
+  const out: MediaItem[] = [];
+  for (const item of [...nativeItems, ...streamItems]) {
+    const key = keyFor(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
 import { log } from '@/log';
 import { withParentalControls } from '@/lib/parental-controls';
 import { HttpRequest, HttpResponse } from '@/http';
@@ -46,7 +60,7 @@ export async function buildHome(request: HttpRequest) {
   const tmdb = new TmdbClient();
 
   try {
-    const resumeItems = [...getNativeResumeItems(targetUserId || 'default', 15), ...await getStreamResumeItems(targetUserId || 'default', 25, false)];
+    const resumeItems = mergeResumeItems(getNativeResumeItems(targetUserId || 'default', 15), await getStreamResumeItems(targetUserId || 'default', 25, false));
     const latestMovies = listNativeLibraryItems({ type: 'Movie', sort: 'recent', limit: 15 });
     const latestSeries = listNativeLibraryItems({ type: 'Series', sort: 'recent', limit: 15 });
     const topRated = listNativeLibraryItems({ sort: 'rating', limit: 15 });
@@ -270,7 +284,7 @@ async function handleGET(request: HttpRequest) {
   const context = contextFromHeaders(request.headers);
   const signals = recommendationSignals(profile, context);
   const library = listNativeLibraryItems({ sort: 'recent', limit: 40 }).filter(item => !signals.blocked.has(contentKey(item)) && !signals.failed.has(contentKey(item)));
-  const resume = [...getNativeResumeItems(profile, 15), ...await getStreamResumeItems(profile, 25, false)].filter(item => item.source !== 'youtube');
+  const resume = mergeResumeItems(getNativeResumeItems(profile, 15), await getStreamResumeItems(profile, 25, false)).filter(item => item.source !== 'youtube');
   const fallback: HomeResponse = { hero: library[0] || null, heroItems: library.slice(0, 5), sections: [
     ...(resume.length ? [{ id: 'continue-watching', title: 'Continue Watching', items: resume }] : []),
     ...(library.length ? [{ id: 'recent-library', title: 'Recently Added to Your Library', items: library }] : []),

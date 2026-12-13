@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApp } from '@/app';
+import { createSession } from '@/lib/session';
+import { closeStateDatabases, stateDatabase, writeState } from '@/state/database';
+import { ensureNativeMediaTables, recordNativeWatchProgress } from '@/lib/native-media';
+import { saveUserRequest } from '@/lib/user-requests';
+import {
+  findDownloadedNativeFile,
+  listAutoManagedMedia,
+  runAutoRequestCycle,
+  runAutoStorageCleanup,
+  saveAutoRequestSettings,
+  setAutoManagedPinned,
+} from '@/lib/auto-requests';
+
+const dir = mkdtempSync(join(tmpdir(), 'homestream-auto-req-'));
+const prevDir = process.env.DATA_DIR;
+const prevSecret = process.env.HOMESTREAM_SESSION_SECRET;
+process.env.DATA_DIR = dir;
+process.env.HOMESTREAM_SESSION_SECRET = 'test-auto-request-session-secret-32-chars';
+
+test.after(() => {
+  closeStateDatabases();
+  if (prevDir === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = prevDir;
+  if (prevSecret === undefined) delete process.env.HOMESTREAM_SESSION_SECRET;
+  else process.env.HOMESTREAM_SESSION_SECRET = prevSecret;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const GIB = 1024 ** 3;
+const healthyDisk = async () => ({ freeBytes: 800 * GIB, totalBytes: 1200 * GIB, mountPath: '/movies' });
+const idleQbit = { isConfigured: () => true, getDownloadingTorrents: async () => [] };
+
+test('TV binge trigger requests rest of season, staggers downloads, and pauses when incomplete queue is busy', async () => {
+  ensureNativeMediaTables();
+  const db = stateDatabase();
+  const now = Date.now();
+  db.exec(`CREATE TABLE IF NOT EXISTS recommendation_playback_sessions (
+    profile_id TEXT NOT NULL, session_id TEXT NOT NULL, playable_id TEXT NOT NULL, content_key TEXT NOT NULL,
+    metadata_json TEXT NOT NULL, recommendation_id TEXT NOT NULL DEFAULT '', row_id TEXT NOT NULL DEFAULT '',
+    artwork TEXT NOT NULL DEFAULT '', variant TEXT NOT NULL, started_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+    last_position REAL NOT NULL DEFAULT 0, watch_seconds REAL NOT NULL DEFAULT 0,
+    play_counted INTEGER NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0, stopped INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(profile_id,session_id))`);
+
+  // Two real streamed episodes of Will Trent S2
+  const meta = JSON.stringify({ seriesName: 'Will Trent', title: 'Episode' });
+  db.prepare(`INSERT INTO recommendation_playback_sessions VALUES('nathan','sess-1','tmdb-ep-208569-2-4','Series:208569',?,'','','','control',?,?,900,900,1,0,0)`).run(meta, now - 60000, now - 60000);
+  db.prepare(`INSERT INTO recommendation_playback_sessions VALUES('nathan','sess-2','tmdb-ep-208569-2-5','Series:208569',?,'','','','control',?,?,900,900,1,0,0)`).run(meta, now - 30000, now - 30000);
+
+  const sonarrCalls: Array<{ tvdb: string | number; seasons: number[] | 'all' | undefined }> = [];
+  const fakeSonarr = {
+    isConfigured: () => true,
+    getAllSeries: async () => [],
+    requestSeries: async (tvdb: string | number, seasons?: number[] | 'all') => { sonarrCalls.push({ tvdb, seasons }); return { success: true, series: { id: 55, title: 'Will Trent', tvdbId: 418716 } }; },
+    getSeriesById: async () => null,
+    unmonitorAndDeleteSeasonFiles: async () => ({ success: true, deletedFiles: 0 }),
+  };
+  const fakeTmdb = {
+    isConfigured: () => true,
+    getTvdbId: async () => 418716,
+    getTvDetails: async () => ({ id: 'tmdb-tv-208569', tmdbId: 208569, title: 'Will Trent', type: 'Series' as const, genres: [], overview: '', posterUrl: '', backdropUrl: '', source: 'tmdb' as const, status: 'not_requested' as const, seasons: [{ id: 's2', seasonNumber: 2, name: 'S2', episodeCount: 10, episodes: [] }] }),
+  };
+  const fakeRadarr = { isConfigured: () => false, getMovieByTmdb: async () => null, requestMovie: async () => ({ success: false }), deleteMovie: async () => false };
+
+  // Busy incomplete queue pauses auto-requesting
+  const busyQbit = { isConfigured: () => true, getDownloadingTorrents: async () => [{ hash: 'a' }, { hash: 'b' }] as never };
+  const paused = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: busyQbit, getDiskSpace: healthyDisk, nowMs: now });
+  assert.equal(paused.requested.length, 0);
+  assert.match(paused.skippedReason || '', /incomplete download/);
+
+  // Idle queue allows requesting Will Trent Season 2
+  const active = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now });
+  assert.deepEqual(active.requested, ['tv:208569:s2']);
+  assert.equal(sonarrCalls.length, 1);
+  assert.deepEqual(sonarrCalls[0], { tvdb: 418716, seasons: [2] });
+
+  // Stagger cooldown blocks immediate follow-up grab
+  const staggered = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now + 5 * 60_000 });
+  assert.equal(staggered.requested.length, 0);
+  assert.match(staggered.skippedReason || '', /Stagger cooldown/);
+});
+
+test('high-confidence movie pre-fetch enforces strict movie caps, respects manual requests, and evicts only unpinned auto-managed items', async () => {
+  ensureNativeMediaTables();
+  writeState('profiles', [{ id: 'nathan', name: 'Nathan', isKids: false }]);
+  saveAutoRequestSettings({ enabled: true, tvBingeEnabled: false, moviePrefetchEnabled: true, maxMoviesPerDay: 1, maxAutoManagedMovies: 2, movieStorageBudgetGb: 20, staggerMinutes: 0 });
+
+  // Mark movie 5001 as manually requested -> must NEVER be auto-requested or touched
+  saveUserRequest({ id: 'movie-5001', mediaType: 'movie', mediaId: 5001, title: 'Manual Pick', status: 'processing', requestedAt: new Date().toISOString() });
+
+  const db = stateDatabase();
+  const now = Date.now();
+  db.exec(`CREATE TABLE IF NOT EXISTS recommendation_jobs (
+    id TEXT PRIMARY KEY, profile TEXT NOT NULL, headers TEXT NOT NULL, state TEXT NOT NULL,
+    lease TEXT, lease_until INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+    available INTEGER NOT NULL, result TEXT, created INTEGER NOT NULL)`);
+  const feed = {
+    sections: [{
+      id: 'recommended-for-you',
+      title: 'Recommended for You',
+      items: [
+        { id: 'tmdb-movie-5001', tmdbId: 5001, title: 'Manual Pick', type: 'Movie', genres: ['Drama'], communityRating: 8.8, year: 2024, source: 'tmdb', status: 'requested', overview: '', posterUrl: '', backdropUrl: '' },
+        { id: 'tmdb-movie-5002', tmdbId: 5002, title: 'Top Auto Movie', type: 'Movie', genres: ['Thriller'], communityRating: 8.5, year: 2024, source: 'tmdb', status: 'not_requested', overview: '', posterUrl: '', backdropUrl: '' },
+        { id: 'tmdb-movie-5003', tmdbId: 5003, title: 'Second Auto Movie', type: 'Movie', genres: ['Thriller'], communityRating: 8.4, year: 2024, source: 'tmdb', status: 'not_requested', overview: '', posterUrl: '', backdropUrl: '' },
+      ],
+    }],
+  };
+  db.prepare("INSERT OR REPLACE INTO recommendation_jobs VALUES('j1','nathan','{}','done',NULL,0,1,?,?,?)").run(now, JSON.stringify(feed), now);
+
+  const requestedMovies: number[] = [];
+  const deletedMovies: number[] = [];
+  const fakeRadarr = {
+    isConfigured: () => true,
+    getMovieByTmdb: async (id: number) => requestedMovies.includes(id) ? { id: 900 + id, title: `Movie ${id}`, tmdbId: id, hasFile: true, sizeOnDisk: 12 * GIB } : null,
+    requestMovie: async (id: number) => { requestedMovies.push(id); return { success: true, movie: { id: 900 + id, title: `Movie ${id}`, tmdbId: id } }; },
+    deleteMovie: async (id: number) => { deletedMovies.push(id); return true; },
+  };
+  const fakeSonarr = { isConfigured: () => false, getAllSeries: async () => [], requestSeries: async () => ({ success: false }), getSeriesById: async () => null, unmonitorAndDeleteSeasonFiles: async () => ({ success: false, deletedFiles: 0 }) };
+
+  // Run 1: skips manual movie 5001, requests top movie 5002 (capped at 1/day)
+  const r1 = await runAutoRequestCycle({ radarr: fakeRadarr, sonarr: fakeSonarr, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now });
+  assert.deepEqual(r1.requested, ['movie:5002']);
+
+  // Run 2 same day: blocked by maxMoviesPerDay = 1
+  const r2 = await runAutoRequestCycle({ radarr: fakeRadarr, sonarr: fakeSonarr, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now + 60_000 });
+  assert.equal(r2.requested.length, 0);
+
+  // Pin movie 5002 -> cleanup must NOT evict it even under low disk space
+  assert.equal(setAutoManagedPinned('movie:5002', true), true);
+  const pinnedCleanup = await runAutoStorageCleanup(undefined, {
+    radarr: fakeRadarr, sonarr: fakeSonarr,
+    getDiskSpace: async () => ({ freeBytes: 50 * GIB, totalBytes: 1200 * GIB, mountPath: '/movies' }),
+    nowMs: now + 40 * 86_400_000,
+  });
+  assert.equal(pinnedCleanup.evicted.length, 0);
+  assert.equal(deletedMovies.length, 0);
+
+  // Unpin + mark watched 10 days ago -> cleanup cleanly evicts it via Radarr
+  assert.equal(setAutoManagedPinned('movie:5002', false), true);
+  db.prepare(`INSERT OR REPLACE INTO native_media_items (id, library_id, type, title, tmdb_id, year, genres_json, overview, created_at, updated_at)
+    VALUES('nat-m-5002','lib','Movie','Top Auto Movie',5002,2024,'[]','',?,?)`).run(now, now);
+  recordNativeWatchProgress('nathan', 'nat-m-5002', 0, 7200 * 10_000_000, true, undefined, 7200, now);
+  const cleaned = await runAutoStorageCleanup(undefined, {
+    radarr: fakeRadarr, sonarr: fakeSonarr, getDiskSpace: healthyDisk, nowMs: now + 10 * 86_400_000,
+  });
+  assert.deepEqual(cleaned.evicted, ['movie:5002']);
+  assert.deepEqual(deletedMovies, [5902]);
+  assert.equal(listAutoManagedMedia().find(i => i.mediaKey === 'movie:5002')?.state, 'evicted');
+});
+
+test('torrent stream endpoint seamlessly swaps to local downloaded file on next episode and admin API enforces access', async () => {
+  ensureNativeMediaTables();
+  const db = stateDatabase();
+  const now = Date.now();
+  const localVideo = join(dir, 'will-trent-s02e05.mp4');
+  writeFileSync(localVideo, Buffer.from('0123456789abcdef'));
+
+  db.prepare(`INSERT OR REPLACE INTO native_media_items (id, library_id, type, title, tmdb_id, year, genres_json, overview, created_at, updated_at)
+    VALUES('nat-s-208569','lib','Series','Will Trent',208569,2023,'[]','',?,?)`).run(now, now);
+  db.prepare(`INSERT OR REPLACE INTO native_media_episodes (id, series_id, season_number, episode_number, name, runtime_seconds)
+    VALUES('nat-e-208569-2-5','nat-s-208569',2,5,'Episode 5',2580)`).run();
+  db.prepare(`INSERT OR REPLACE INTO native_media_files (id, item_id, episode_id, file_path, file_size, duration_ticks, updated_at)
+    VALUES('nat-f-208569-2-5','nat-s-208569','nat-e-208569-2-5',?,?,?,?)`).run(localVideo, 16, 2580 * 10_000_000, new Date(now).toISOString());
+
+  const found = findDownloadedNativeFile(208569, 'tv', 2, 5);
+  assert.equal(found?.fileId, 'nat-f-208569-2-5');
+
+  writeState('profiles', [
+    { id: 'admin-1', name: 'Admin', isAdministrator: true, isKids: false },
+    { id: 'kid-1', name: 'Kid', isAdministrator: false, isKids: true, kidsRating: 'PG' },
+  ]);
+  const app = createApp();
+  try {
+    const adminTok = await createSession({ id: 'admin-1', name: 'Admin', admin: true }, 'web');
+    const kidTok = await createSession({ id: 'kid-1', name: 'Kid', admin: false }, 'web');
+
+    // Torrent endpoint serves the downloaded local file directly without touching Sonarr/torrents!
+    const probe = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stream/torrent?tmdbId=208569&type=tv&season=2&episode=5&probe=1',
+      headers: { cookie: `homeflix_session=${adminTok}` },
+    });
+    assert.equal(probe.statusCode, 200);
+    assert.equal(probe.json().source, 'native-local');
+    assert.equal(probe.json().durationSeconds, 2580);
+
+    const direct = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stream/torrent?tmdbId=208569&type=tv&season=2&episode=5&native=1',
+      headers: { cookie: `homeflix_session=${adminTok}` },
+    });
+    assert.equal(direct.statusCode, 200);
+    assert.equal(direct.headers['x-homestream-source'], 'native-local');
+    assert.equal(direct.body, '0123456789abcdef');
+
+    // Auto-requests admin endpoint enforces admin-only access
+    const adminGet = await app.inject({ method: 'GET', url: '/api/v1/auto-requests', headers: { cookie: `homeflix_session=${adminTok}` } });
+    assert.equal(adminGet.statusCode, 200);
+    assert.equal(typeof adminGet.json().settings.enabled, 'boolean');
+
+    const kidGet = await app.inject({ method: 'GET', url: '/api/v1/auto-requests?userId=kid-1', headers: { cookie: `homeflix_session=${kidTok}` } });
+    assert.equal(kidGet.statusCode, 403);
+  } finally {
+    await app.close();
+  }
+});

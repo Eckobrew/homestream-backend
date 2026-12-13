@@ -14,6 +14,12 @@ export interface SonarrSeries {
   seasons?: Array<{
     seasonNumber: number;
     monitored?: boolean;
+    statistics?: {
+      episodeFileCount?: number;
+      episodeCount?: number;
+      totalEpisodeCount?: number;
+      sizeOnDisk?: number;
+    };
   }>;
 }
 
@@ -232,6 +238,65 @@ export class SonarrClient {
       if (!search.ok) return { success: false, error: `Sonarr search failed (HTTP ${search.status})` };
     }
     return { success: true, series: updated };
+  }
+
+  async getSeriesById(seriesId: number): Promise<SonarrSeries | null> {
+    if (!this.isConfigured() || !Number.isInteger(seriesId) || seriesId <= 0) return null;
+    try {
+      const res = await fetch(`${this.baseUrl}/api/v3/series/${seriesId}`, {
+        headers: this.getHeaders(),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  }
+
+  async unmonitorAndDeleteSeasonFiles(
+    seriesId: number,
+    seasonNumber: number
+  ): Promise<{ success: boolean; deletedFiles: number }> {
+    if (!this.isConfigured() || !Number.isInteger(seriesId) || seriesId <= 0) {
+      return { success: false, deletedFiles: 0 };
+    }
+    try {
+      const series = await this.getSeriesById(seriesId);
+      if (!series) return { success: true, deletedFiles: 0 };
+      const updatedSeasons = (series.seasons || []).map(season =>
+        season.seasonNumber === seasonNumber ? { ...season, monitored: false } : season
+      );
+      const anyMonitored = updatedSeasons.some(s => s.monitored);
+      const putRes = await fetch(`${this.baseUrl}/api/v3/series/${seriesId}`, {
+        method: 'PUT',
+        headers: this.getHeaders(),
+        body: JSON.stringify({ ...series, monitored: anyMonitored, seasons: updatedSeasons }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!putRes.ok) return { success: false, deletedFiles: 0 };
+
+      const filesRes = await fetch(`${this.baseUrl}/api/v3/episodefile?seriesId=${seriesId}`, {
+        headers: this.getHeaders(),
+        signal: AbortSignal.timeout(10000),
+      });
+      let deletedFiles = 0;
+      if (filesRes.ok) {
+        const files = (await filesRes.json()) as Array<{ id: number; seasonNumber?: number }>;
+        for (const file of Array.isArray(files) ? files : []) {
+          if (file.seasonNumber !== seasonNumber) continue;
+          const del = await fetch(`${this.baseUrl}/api/v3/episodefile/${file.id}`, {
+            method: 'DELETE',
+            headers: this.getHeaders(),
+            signal: AbortSignal.timeout(10000),
+          });
+          if (del.ok || del.status === 404) deletedFiles++;
+        }
+      }
+      return { success: true, deletedFiles };
+    } catch {
+      return { success: false, deletedFiles: 0 };
+    }
   }
 
   async getEpisodes(seriesId: number, seasonNumber?: number): Promise<any[]> {

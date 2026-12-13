@@ -1,4 +1,5 @@
 import * as recommendationsService from './services/recommendations/handler';
+import * as autoRequestsService from './services/auto-requests/handler';
 import * as music from './services/music/handler';
 import * as books from './services/books/handler';
 import * as requested from './services/requested/handler';
@@ -35,6 +36,7 @@ import * as sessions from './services/sessions/handler';
 import * as castBridge from './services/cast-bridge/handler';
 export const routes = [
   {path:'/api/recommendations',methods:['GET','POST'],service:recommendationsService},
+  {path:'/api/auto-requests',methods:['GET','POST'],service:autoRequestsService},
   {path:'/api/music',methods:['GET'],service:music},
   {path:'/api/music/album',methods:['GET','DELETE'],service:music},
   {path:'/api/music/artwork',methods:['GET'],service:music},

@@ -9,6 +9,8 @@ export interface RadarrMovie {
   year?: number;
   path?: string;
   monitored?: boolean;
+  hasFile?: boolean;
+  sizeOnDisk?: number;
   runtime?: number;
   qualityProfileId?: number;
 }
@@ -232,6 +234,19 @@ export class RadarrClient {
     }
 
     return { success: true, movie: movie || undefined };
+  }
+
+  async deleteMovie(movieId: number, deleteFiles = true): Promise<boolean> {
+    if (!this.isConfigured() || !Number.isInteger(movieId) || movieId <= 0) return false;
+    try {
+      const res = await fetch(
+        `${this.baseUrl}/api/v3/movie/${movieId}?deleteFiles=${deleteFiles ? 'true' : 'false'}&addImportExclusion=false`,
+        { method: 'DELETE', headers: this.getHeaders(), signal: AbortSignal.timeout(15000) }
+      );
+      return res.ok || res.status === 404;
+    } catch {
+      return false;
+    }
   }
 
   async getReleases(movieId: number, timeoutMs = 45000): Promise<RadarrRelease[]> {
