@@ -72,7 +72,7 @@ test('TV binge trigger requests rest of season, staggers downloads, and pauses w
   const busyQbit = { isConfigured: () => true, getDownloadingTorrents: async () => [{ hash: 'a' }, { hash: 'b' }] as never };
   const paused = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: busyQbit, getDiskSpace: healthyDisk, nowMs: now });
   assert.equal(paused.requested.length, 0);
-  assert.match(paused.skippedReason || '', /incomplete download/);
+  assert.match(paused.skippedReason || '', /incomplete.*download/);
 
   // Idle queue allows requesting Will Trent Season 2
   const active = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now });
@@ -209,4 +209,172 @@ test('torrent stream endpoint seamlessly swaps to local downloaded file on next 
   } finally {
     await app.close();
   }
+});
+
+test('incomplete LVM-thin byte budget reserves headroom for user requests & fails closed when qBittorrent is unreachable', async () => {
+  const db = stateDatabase();
+  const now = Date.now() + 20 * 86_400_000;
+  saveAutoRequestSettings({
+    enabled: true,
+    tvBingeEnabled: false,
+    moviePrefetchEnabled: true,
+    maxMoviesPerDay: 2,
+    maxAutoManagedMovies: 5,
+    movieStorageBudgetGb: 40,
+    maxConcurrentDownloads: 3,
+    maxIncompleteGb: 80,
+    staggerMinutes: 0,
+    dryRun: false,
+  });
+
+  writeState('profiles', [{ id: 'nathan', name: 'Nathan', isAdministrator: true, isKids: false }]);
+  db.prepare("INSERT OR REPLACE INTO recommendation_jobs VALUES('job-inc','nathan','{}','done',NULL,0,1,?,?,?)").run(
+    now,
+    JSON.stringify({
+      sections: [{
+        id: 'recommended-for-you',
+        title: 'Recommended',
+        items: [{ id: 'tmdb-movie-6101', type: 'Movie', title: 'Incomplete Guard Movie', tmdbId: 6101, communityRating: 8.6, source: 'tmdb' }],
+      }],
+    }),
+    now,
+  );
+
+  const requestedMovies: number[] = [];
+  const fakeRadarr = {
+    isConfigured: () => true,
+    getMovieByTmdb: async () => null,
+    requestMovie: async (tmdbId: number) => { requestedMovies.push(tmdbId); return { success: true, movie: { id: 6900 + tmdbId, title: 'x', tmdbId, hasFile: false, sizeOnDisk: 0 } }; },
+    deleteMovie: async () => true,
+  };
+  const fakeSonarr = {
+    isConfigured: () => false,
+    getAllSeries: async () => [],
+    requestSeries: async () => ({ success: false }),
+    getSeriesById: async () => null,
+    unmonitorAndDeleteSeasonFiles: async () => ({ success: true, deletedFiles: 0 }),
+  };
+
+  // 1. qBittorrent unreachable -> fail closed so /incomplete is never filled blind
+  const unreachable = await runAutoRequestCycle({
+    radarr: fakeRadarr,
+    sonarr: fakeSonarr,
+    qbit: {
+      isConfigured: () => true,
+      getDownloadingTorrents: async () => [],
+      getIncompleteVolumeUsage: async () => ({ ok: false, activeCount: 0, movingCount: 0, downloadedBytes: 0, committedBytes: 0 }),
+    },
+    getDiskSpace: healthyDisk,
+    nowMs: now,
+  });
+  assert.deepEqual(unreachable.requested, []);
+  assert.match(unreachable.skippedReason || '', /unreachable/i);
+
+  // 2. Single 72 GB user download (activeCount=1 < maxConcurrent=3) + 10 GB movie reserve > 80 GB cap -> pauses to keep headroom
+  const tightIncomplete = await runAutoRequestCycle({
+    radarr: fakeRadarr,
+    sonarr: fakeSonarr,
+    qbit: {
+      isConfigured: () => true,
+      getDownloadingTorrents: async () => [],
+      getIncompleteVolumeUsage: async () => ({ ok: true, activeCount: 1, movingCount: 1, downloadedBytes: 72 * 1024 ** 3, committedBytes: 72 * 1024 ** 3 }),
+    },
+    getDiskSpace: healthyDisk,
+    nowMs: now + 1000,
+  });
+  assert.deepEqual(tightIncomplete.requested, []);
+  assert.match(tightIncomplete.skippedReason || '', /incomplete/i);
+
+  // 3. Once user download drops to 40 GB committed (40 + 10 <= 80 GB) -> movie auto-request proceeds while leaving room on /incomplete
+  const roomy = await runAutoRequestCycle({
+    radarr: fakeRadarr,
+    sonarr: fakeSonarr,
+    qbit: {
+      isConfigured: () => true,
+      getDownloadingTorrents: async () => [],
+      getIncompleteVolumeUsage: async () => ({ ok: true, activeCount: 1, movingCount: 0, downloadedBytes: 15 * 1024 ** 3, committedBytes: 40 * 1024 ** 3 }),
+    },
+    getDiskSpace: healthyDisk,
+    nowMs: now + 2000,
+  });
+  assert.deepEqual(roomy.requested, ['movie:6101']);
+  assert.deepEqual(requestedMovies, [6101]);
+});
+
+test('auto-managed movies rotate oldest unpinned movie out when slots are full and a fresher pick is ready', async () => {
+  const db = stateDatabase();
+  const base = Date.now() + 40 * 86_400_000;
+  // Clear prior active auto-managed movies to isolate rotation test
+  db.prepare("DELETE FROM auto_managed_media WHERE media_type='movie'").run();
+
+  saveAutoRequestSettings({
+    enabled: true,
+    tvBingeEnabled: false,
+    moviePrefetchEnabled: true,
+    maxMoviesPerDay: 1,
+    maxAutoManagedMovies: 2,
+    movieStorageBudgetGb: 40,
+    maxConcurrentDownloads: 2,
+    maxIncompleteGb: 80,
+    staggerMinutes: 0,
+    movieRotationDays: 5,
+    staleMovieRetentionDays: 14,
+    dryRun: false,
+  });
+
+  // Seed 2 full slots: one pinned (7d old, must NOT rotate), one unpinned (6d old, eligible to rotate)
+  db.prepare(`INSERT INTO auto_managed_media
+    (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
+    VALUES('movie:7001','movie',7001,NULL,7901,NULL,'Pinned Keeper','nathan','Top pick',2.0,1,'available',?, ?, 0, 0)`)
+    .run(8 * 1024 ** 3, base - 7 * 86_400_000);
+  db.prepare(`INSERT INTO auto_managed_media
+    (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
+    VALUES('movie:7002','movie',7002,NULL,7902,NULL,'Old Unwatched Movie','nathan','Top pick',1.8,0,'available',?, ?, 0, 0)`)
+    .run(8 * 1024 ** 3, base - 6 * 86_400_000);
+
+  db.prepare("INSERT OR REPLACE INTO recommendation_jobs VALUES('job-rot','nathan','{}','done',NULL,0,1,?,?,?)").run(
+    base,
+    JSON.stringify({
+      sections: [{
+        id: 'recommended-for-you',
+        title: 'Recommended',
+        items: [{ id: 'tmdb-movie-7003', type: 'Movie', title: 'Fresh Top Movie', tmdbId: 7003, communityRating: 8.8, source: 'tmdb' }],
+      }],
+    }),
+    base,
+  );
+
+  const deleted: number[] = [];
+  const requested: number[] = [];
+  const fakeRadarr = {
+    isConfigured: () => true,
+    getMovieByTmdb: async (tmdbId: number) => tmdbId === 7001 || tmdbId === 7002 ? { id: 7900 + (tmdbId - 7000), tmdbId, title: 'x', monitored: true, hasFile: true, sizeOnDisk: 8 * 1024 ** 3 } : null,
+    requestMovie: async (tmdbId: number) => { requested.push(tmdbId); return { success: true, movie: { id: 7903, title: 'Fresh Top Movie', tmdbId, hasFile: false, sizeOnDisk: 0 } }; },
+    deleteMovie: async (movieId: number) => { deleted.push(movieId); return true; },
+  };
+  const fakeSonarr = {
+    isConfigured: () => false,
+    getAllSeries: async () => [],
+    requestSeries: async () => ({ success: false }),
+    getSeriesById: async () => null,
+    unmonitorAndDeleteSeasonFiles: async () => ({ success: true, deletedFiles: 0 }),
+  };
+
+  const res = await runAutoRequestCycle({
+    radarr: fakeRadarr,
+    sonarr: fakeSonarr,
+    qbit: { isConfigured: () => false, getDownloadingTorrents: async () => [] },
+    getDiskSpace: healthyDisk,
+    nowMs: base,
+  });
+
+  // Unpinned 6d-old movie rotated out, pinned movie preserved, fresher top pick requested
+  assert.deepEqual(res.evicted, ['movie:7002']);
+  assert.deepEqual(deleted, [7902]);
+  assert.deepEqual(res.requested, ['movie:7003']);
+  assert.deepEqual(requested, [7003]);
+  const items = listAutoManagedMedia();
+  assert.equal(items.find(i => i.mediaKey === 'movie:7001')?.state, 'available');
+  assert.equal(items.find(i => i.mediaKey === 'movie:7002')?.state, 'evicted');
+  assert.equal(items.find(i => i.mediaKey === 'movie:7003')?.state, 'requested');
 });

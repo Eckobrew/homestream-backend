@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { readState, stateDatabase } from '@/state/database';
 import { RadarrClient } from './radarr';
 import { SonarrClient } from './sonarr';
-import { QBittorrentClient } from './qbittorrent';
+import { QBittorrentClient, type IncompleteVolumeUsage } from './qbittorrent';
 import { TmdbClient } from './tmdb';
 import { getServerConfig } from './config';
 import { ensureNativeMediaTables, listNativeLibraryItems } from './native-media';
@@ -29,10 +29,12 @@ export interface AutoRequestSettings {
   minFreeSpaceGb: number;
   minMovieRating: number;
   maxConcurrentDownloads: number;
+  maxIncompleteGb: number;
   staggerMinutes: number;
   watchedMovieRetentionDays: number;
   watchedSeasonRetentionDays: number;
   staleMovieRetentionDays: number;
+  movieRotationDays: number;
   dryRun: boolean;
 }
 
@@ -50,10 +52,12 @@ export const DEFAULT_AUTO_REQUEST_SETTINGS: AutoRequestSettings = {
   minFreeSpaceGb: 200,
   minMovieRating: 7.4,
   maxConcurrentDownloads: 2,
+  maxIncompleteGb: 80,
   staggerMinutes: 30,
   watchedMovieRetentionDays: 7,
   watchedSeasonRetentionDays: 14,
-  staleMovieRetentionDays: 30,
+  staleMovieRetentionDays: 14,
+  movieRotationDays: 5,
   dryRun: false,
 };
 
@@ -97,19 +101,51 @@ export interface StorageSnapshot {
   movieBudgetBytes: number;
   minFreeBytes: number;
   activeDownloads: number;
+  movingDownloads: number;
+  incompleteCommittedBytes: number;
+  incompleteDownloadedBytes: number;
+  incompleteLimitBytes: number;
+  incompleteReachable: boolean;
   mountPath: string;
 }
 
 export interface AutoRequestDeps {
   radarr?: Pick<RadarrClient, 'isConfigured' | 'getMovieByTmdb' | 'requestMovie' | 'deleteMovie'>;
   sonarr?: Pick<SonarrClient, 'isConfigured' | 'getAllSeries' | 'requestSeries' | 'getSeriesById' | 'unmonitorAndDeleteSeasonFiles'>;
-  qbit?: Pick<QBittorrentClient, 'isConfigured' | 'getDownloadingTorrents'>;
+  qbit?: Pick<QBittorrentClient, 'isConfigured' | 'getDownloadingTorrents'> & Partial<Pick<QBittorrentClient, 'getIncompleteVolumeUsage'>>;
   tmdb?: Pick<TmdbClient, 'isConfigured' | 'getTvdbId' | 'getTvDetails'>;
   getDiskSpace?: () => Promise<{ freeBytes: number; totalBytes: number; mountPath: string }>;
   nowMs?: number;
 }
 
 const GIB = 1024 ** 3;
+const TV_INCOMPLETE_RESERVE_BYTES = 20 * GIB;
+const MOVIE_INCOMPLETE_RESERVE_BYTES = 10 * GIB;
+
+async function readIncompleteUsage(qbit: NonNullable<AutoRequestDeps['qbit']>): Promise<IncompleteVolumeUsage> {
+  if (!qbit.isConfigured()) {
+    return { ok: true, activeCount: 0, movingCount: 0, downloadedBytes: 0, committedBytes: 0 };
+  }
+  try {
+    if (typeof qbit.getIncompleteVolumeUsage === 'function') {
+      return await qbit.getIncompleteVolumeUsage();
+    }
+    const list = await qbit.getDownloadingTorrents();
+    let movingCount = 0;
+    let downloadedBytes = 0;
+    let committedBytes = 0;
+    for (const t of list) {
+      if ((t.state || '').toLowerCase() === 'moving') movingCount++;
+      const dl = Math.max(0, Number(t.downloaded || 0));
+      const sz = Number(t.size && t.size > 0 ? t.size : t.total_size || 0);
+      downloadedBytes += dl;
+      committedBytes += Math.max(dl, sz);
+    }
+    return { ok: true, activeCount: list.length, movingCount, downloadedBytes, committedBytes };
+  } catch {
+    return { ok: false, activeCount: 0, movingCount: 0, downloadedBytes: 0, committedBytes: 0 };
+  }
+}
 const initialized = new WeakSet<ReturnType<typeof stateDatabase>>();
 
 function database() {
@@ -180,10 +216,12 @@ export function getAutoRequestSettings(): AutoRequestSettings {
     minFreeSpaceGb: clampNum(saved.minFreeSpaceGb, DEFAULT_AUTO_REQUEST_SETTINGS.minFreeSpaceGb, 20, 2000),
     minMovieRating: clampNum(saved.minMovieRating, DEFAULT_AUTO_REQUEST_SETTINGS.minMovieRating, 5.5, 9.5, false),
     maxConcurrentDownloads: clampNum(saved.maxConcurrentDownloads, DEFAULT_AUTO_REQUEST_SETTINGS.maxConcurrentDownloads, 1, 10),
+    maxIncompleteGb: clampNum(saved.maxIncompleteGb, DEFAULT_AUTO_REQUEST_SETTINGS.maxIncompleteGb, 10, 1000),
     staggerMinutes: clampNum(saved.staggerMinutes, DEFAULT_AUTO_REQUEST_SETTINGS.staggerMinutes, 0, 240),
     watchedMovieRetentionDays: clampNum(saved.watchedMovieRetentionDays, DEFAULT_AUTO_REQUEST_SETTINGS.watchedMovieRetentionDays, 1, 90),
     watchedSeasonRetentionDays: clampNum(saved.watchedSeasonRetentionDays, DEFAULT_AUTO_REQUEST_SETTINGS.watchedSeasonRetentionDays, 1, 180),
     staleMovieRetentionDays: clampNum(saved.staleMovieRetentionDays, DEFAULT_AUTO_REQUEST_SETTINGS.staleMovieRetentionDays, 3, 180),
+    movieRotationDays: clampNum(saved.movieRotationDays, DEFAULT_AUTO_REQUEST_SETTINGS.movieRotationDays, 0, 90),
     dryRun: typeof saved.dryRun === 'boolean' ? saved.dryRun : DEFAULT_AUTO_REQUEST_SETTINGS.dryRun,
   };
 }
@@ -205,10 +243,12 @@ export function saveAutoRequestSettings(patch: Partial<AutoRequestSettings>): Au
     ...(patch.minFreeSpaceGb !== undefined ? { minFreeSpaceGb: clampNum(patch.minFreeSpaceGb, current.minFreeSpaceGb, 20, 2000) } : {}),
     ...(patch.minMovieRating !== undefined ? { minMovieRating: clampNum(patch.minMovieRating, current.minMovieRating, 5.5, 9.5, false) } : {}),
     ...(patch.maxConcurrentDownloads !== undefined ? { maxConcurrentDownloads: clampNum(patch.maxConcurrentDownloads, current.maxConcurrentDownloads, 1, 10) } : {}),
+    ...(patch.maxIncompleteGb !== undefined ? { maxIncompleteGb: clampNum(patch.maxIncompleteGb, current.maxIncompleteGb, 10, 1000) } : {}),
     ...(patch.staggerMinutes !== undefined ? { staggerMinutes: clampNum(patch.staggerMinutes, current.staggerMinutes, 0, 240) } : {}),
     ...(patch.watchedMovieRetentionDays !== undefined ? { watchedMovieRetentionDays: clampNum(patch.watchedMovieRetentionDays, current.watchedMovieRetentionDays, 1, 90) } : {}),
     ...(patch.watchedSeasonRetentionDays !== undefined ? { watchedSeasonRetentionDays: clampNum(patch.watchedSeasonRetentionDays, current.watchedSeasonRetentionDays, 1, 180) } : {}),
     ...(patch.staleMovieRetentionDays !== undefined ? { staleMovieRetentionDays: clampNum(patch.staleMovieRetentionDays, current.staleMovieRetentionDays, 3, 180) } : {}),
+    ...(patch.movieRotationDays !== undefined ? { movieRotationDays: clampNum(patch.movieRotationDays, current.movieRotationDays, 0, 90) } : {}),
     ...(typeof patch.dryRun === 'boolean' ? { dryRun: patch.dryRun } : {}),
   };
   database().prepare("INSERT INTO metadata(name,value) VALUES('auto_request_settings',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value")
@@ -618,18 +658,38 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
 
     const db = database();
 
-    // Staggering guardrails: respect active incomplete download cap AND cooldown between requests
-    // so the /downloads incomplete volume never fills up simultaneously.
+    // Staggering & separate /incomplete LVM-thin volume guardrails:
+    // Keep ample headroom on qBittorrent's /incomplete disk for user requests, torrent streaming, and other downloads.
     const qbit = deps.qbit || new QBittorrentClient();
-    const activeDownloads = qbit.isConfigured() ? (await qbit.getDownloadingTorrents().catch(() => [])).length : 0;
-    if (activeDownloads >= settings.maxConcurrentDownloads) {
+    const incomplete = await readIncompleteUsage(qbit);
+    const incompleteLimitBytes = settings.maxIncompleteGb * GIB;
+    if (qbit.isConfigured() && !incomplete.ok) {
+      observeRecommendation('auto-request', 'qbit-unreachable', performance.now() - started);
+      return {
+        requested,
+        evicted: cleanup.evicted,
+        skippedReason: 'Paused: qBittorrent unreachable (protecting /incomplete volume)',
+      };
+    }
+    if (incomplete.activeCount >= settings.maxConcurrentDownloads) {
       observeRecommendation('auto-request', 'queue-busy', performance.now() - started);
       return {
         requested,
         evicted: cleanup.evicted,
-        skippedReason: `Paused while ${activeDownloads} incomplete download${activeDownloads === 1 ? '' : 's'} active (limit ${settings.maxConcurrentDownloads})`,
+        skippedReason: `Paused while ${incomplete.activeCount} incomplete/moving download${incomplete.activeCount === 1 ? '' : 's'} active (limit ${settings.maxConcurrentDownloads})`,
       };
     }
+    if (incomplete.committedBytes >= incompleteLimitBytes) {
+      observeRecommendation('auto-request', 'incomplete-full', performance.now() - started);
+      return {
+        requested,
+        evicted: cleanup.evicted,
+        skippedReason: `Paused: /incomplete has ${(incomplete.committedBytes / GIB).toFixed(1)} GB committed (cap ${settings.maxIncompleteGb} GB — keeping headroom for user requests & other downloads)`,
+      };
+    }
+    const canFitIncomplete = (reserveBytes: number) =>
+      incomplete.committedBytes === 0 || incomplete.committedBytes + reserveBytes <= incompleteLimitBytes;
+    let incompleteSkippedReason: string | undefined;
 
     if (settings.staggerMinutes > 0) {
       const lastReq = db.prepare("SELECT MAX(requested_at) AS ts FROM auto_managed_media WHERE state!='evicted'").get() as { ts?: number | null } | undefined;
@@ -657,6 +717,9 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
 
     // --- 1. TV Binge Auto-Requesting (real HomeStream streams, NOT bulk Netflix CSV history) ---
     if (settings.tvBingeEnabled && sonarr.isConfigured() && tableExists('recommendation_playback_sessions')) {
+      if (!canFitIncomplete(TV_INCOMPLETE_RESERVE_BYTES)) {
+        incompleteSkippedReason = `Paused TV season auto-request: /incomplete has ${(incomplete.committedBytes / GIB).toFixed(1)} GB committed (needs 20 GB headroom under ${settings.maxIncompleteGb} GB cap)`;
+      } else {
       const activeSeasons = active.filter(i => i.mediaType === 'tv').length;
       let seasonsAdded = 0;
 
@@ -759,28 +822,50 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
           }
         }
       }
+      }
     }
 
-    // --- 2. High-Confidence Movie Pre-Fetching (strictly capped by daily count, total movie count, movie GB sub-cap, and 1-per-cycle stagger) ---
+    // --- 2. High-Confidence Movie Pre-Fetching + Rotation (strictly capped by daily count, total movie count, movie GB sub-cap, /incomplete headroom, and 1-per-cycle stagger) ---
     if (
       requested.length < perCycleCap &&
       settings.moviePrefetchEnabled &&
       settings.maxMoviesPerDay > 0 &&
       settings.maxAutoManagedMovies > 0 &&
       settings.movieStorageBudgetGb > 0 &&
-      movieAutoBytes < settings.movieStorageBudgetGb * GIB &&
       radarr.isConfigured()
     ) {
-      const activeMovies = active.filter(i => i.mediaType === 'movie').length;
+      if (!canFitIncomplete(MOVIE_INCOMPLETE_RESERVE_BYTES)) {
+        incompleteSkippedReason = incompleteSkippedReason || `Paused movie auto-request: /incomplete has ${(incomplete.committedBytes / GIB).toFixed(1)} GB committed (needs 10 GB headroom under ${settings.maxIncompleteGb} GB cap)`;
+      } else {
+      const activeMovieItems = active.filter(i => i.mediaType === 'movie');
+      const activeMovies = activeMovieItems.length;
       const startOfUtcDay = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
       const requestedToday = Number((db.prepare(
         "SELECT COUNT(*) n FROM auto_managed_media WHERE media_type='movie' AND requested_at>=?"
       ).get(startOfUtcDay) as { n: number } | undefined)?.n || 0);
 
-      let moviesRemaining = Math.min(
-        Math.max(0, settings.maxMoviesPerDay - requestedToday),
-        Math.max(0, settings.maxAutoManagedMovies - activeMovies),
-      );
+      const dailyAllowance = Math.max(0, settings.maxMoviesPerDay - requestedToday);
+      const needsRotation = activeMovies >= settings.maxAutoManagedMovies || movieAutoBytes >= settings.movieStorageBudgetGb * GIB;
+      const rotatableMovies = needsRotation && settings.movieRotationDays > 0
+        ? activeMovieItems
+          .filter(item => !item.pinned)
+          .map(item => ({ item, status: inspectItemWatchStatus(item) }))
+          .filter(({ item, status }) => {
+            if (status.inProgress) return false;
+            const ageDays = (now - item.requestedAt) / 86_400_000;
+            return status.watched || ageDays >= settings.movieRotationDays;
+          })
+          .sort((a, b) => {
+            const aRank = a.status.watched ? 0 : 1;
+            const bRank = b.status.watched ? 0 : 1;
+            if (aRank !== bRank) return aRank - bRank;
+            return a.item.requestedAt - b.item.requestedAt;
+          })
+        : [];
+
+      let moviesRemaining = needsRotation
+        ? (rotatableMovies.length > 0 ? Math.min(dailyAllowance, 1) : 0)
+        : Math.min(dailyAllowance, Math.max(0, settings.maxAutoManagedMovies - activeMovies));
 
       if (moviesRemaining > 0 && tableExists('recommendation_jobs')) {
         const profiles = readState<UserProfile[]>('profiles', []).filter(p => !isKids(p));
@@ -829,6 +914,17 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
           if (existingRadarr?.monitored || existingRadarr?.hasFile) continue;
 
           const reason = `Top recommendation (rating ${(cand.item.communityRating || 0).toFixed(1)}, score ${cand.confidence.toFixed(2)})`;
+          if (needsRotation) {
+            const toRotate = rotatableMovies.shift();
+            if (!toRotate) break;
+            const ageDays = Math.max(1, Math.floor((now - toRotate.item.requestedAt) / 86_400_000));
+            const rotReason = toRotate.status.watched
+              ? `Rotated out watched movie to bring in fresher pick: ${cand.item.title}`
+              : `Rotated out after ${ageDays}d to bring in fresher pick: ${cand.item.title}`;
+            const evictedOk = await evictAutoManagedItem(toRotate.item.mediaKey, rotReason, deps, settings.dryRun);
+            if (!evictedOk) break;
+            cleanup.evicted.push(toRotate.item.mediaKey);
+          }
           if (settings.dryRun) {
             logEvent('request', mediaKey, cand.item.title, `${reason} (dry run)`, 0, true, now);
             requested.push(mediaKey);
@@ -849,10 +945,15 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
           }
         }
       }
+      }
     }
 
     observeRecommendation('auto-request', requested.length || cleanup.evicted.length ? 'active' : 'idle', performance.now() - started);
-    return { requested, evicted: cleanup.evicted };
+    return {
+      requested,
+      evicted: cleanup.evicted,
+      ...(requested.length === 0 && incompleteSkippedReason ? { skippedReason: incompleteSkippedReason } : {}),
+    };
   } catch (err) {
     observeRecommendation('auto-request', 'failed', performance.now() - started);
     throw err;
@@ -869,7 +970,7 @@ export async function autoRequestStatus(deps: AutoRequestDeps = {}) {
   const movieAutoBytes = active.filter(i => i.mediaType === 'movie').reduce((sum, i) => sum + i.sizeBytes, 0);
   const tvAutoBytes = active.filter(i => i.mediaType === 'tv').reduce((sum, i) => sum + i.sizeBytes, 0);
   const qbit = deps.qbit || new QBittorrentClient();
-  const activeDownloads = qbit.isConfigured() ? (await qbit.getDownloadingTorrents().catch(() => [])).length : 0;
+  const incomplete = await readIncompleteUsage(qbit);
   const storage: StorageSnapshot = {
     freeBytes: disk.freeBytes,
     totalBytes: disk.totalBytes,
@@ -879,7 +980,12 @@ export async function autoRequestStatus(deps: AutoRequestDeps = {}) {
     budgetBytes: settings.storageBudgetGb * GIB,
     movieBudgetBytes: settings.movieStorageBudgetGb * GIB,
     minFreeBytes: settings.minFreeSpaceGb * GIB,
-    activeDownloads,
+    activeDownloads: incomplete.activeCount,
+    movingDownloads: incomplete.movingCount,
+    incompleteCommittedBytes: incomplete.committedBytes,
+    incompleteDownloadedBytes: incomplete.downloadedBytes,
+    incompleteLimitBytes: settings.maxIncompleteGb * GIB,
+    incompleteReachable: incomplete.ok,
     mountPath: disk.mountPath,
   };
   return {

@@ -11,6 +11,8 @@ export interface QBittorrentRawTorrent {
   upspeed?: number;
   eta: number;
   state: string;
+  size?: number;
+  amount_left?: number;
   total_size: number;
   downloaded: number;
   uploaded?: number;
@@ -48,6 +50,35 @@ const VIDEO_EXTENSIONS = new Set([
   '.flv',
   '.wmv',
 ]);
+
+export interface IncompleteVolumeUsage {
+  ok: boolean;
+  activeCount: number;
+  movingCount: number;
+  downloadedBytes: number;
+  committedBytes: number;
+}
+
+const INCOMPLETE_STATES = new Set([
+  'downloading',
+  'forceddl',
+  'stalleddl',
+  'metadl',
+  'allocating',
+  'queueddl',
+  'checkingdl',
+  'pauseddl',
+  'stoppeddl',
+  'moving',
+  'error',
+  'missingfiles',
+]);
+
+export function isTorrentOccupyingIncomplete(t: Pick<QBittorrentRawTorrent, 'progress' | 'state'>): boolean {
+  const state = (t.state || '').toLowerCase();
+  if (t.progress < 1.0) return true;
+  return state === 'moving' || state.includes('dl') || INCOMPLETE_STATES.has(state);
+}
 
 export function isVideoFile(filename: string): boolean {
   const dotIndex = filename.lastIndexOf('.');
@@ -210,19 +241,37 @@ export class QBittorrentClient {
   async getDownloadingTorrents(): Promise<QBittorrentRawTorrent[]> {
     const list = await this.request<QBittorrentRawTorrent[]>('/api/v2/torrents/info');
     if (!Array.isArray(list)) return [];
-    return list.filter((t) => {
-      if (t.progress < 1.0) return true;
-      const state = (t.state || '').toLowerCase();
-      return (
-        state.includes('dl') ||
-        state === 'downloading' ||
-        state === 'stalleddl' ||
-        state === 'metadl' ||
-        state === 'allocating' ||
-        state === 'queueddl' ||
-        state === 'checkingdl'
-      );
-    });
+    return list.filter(isTorrentOccupyingIncomplete);
+  }
+
+  /**
+   * Measures all torrents currently occupying qBittorrent's separate `/incomplete` volume
+   * (including active, queued, paused, stalled, and `moving` torrents copying to NAS).
+   * Returns `ok: false` if qBittorrent cannot be reached so callers can fail closed.
+   */
+  async getIncompleteVolumeUsage(): Promise<IncompleteVolumeUsage> {
+    const list = await this.request<QBittorrentRawTorrent[]>('/api/v2/torrents/info');
+    if (!Array.isArray(list)) {
+      return { ok: false, activeCount: 0, movingCount: 0, downloadedBytes: 0, committedBytes: 0 };
+    }
+    const occupying = list.filter(isTorrentOccupyingIncomplete);
+    let movingCount = 0;
+    let downloadedBytes = 0;
+    let committedBytes = 0;
+    for (const t of occupying) {
+      if ((t.state || '').toLowerCase() === 'moving') movingCount++;
+      const dl = Math.max(0, Number(t.downloaded || 0));
+      const selectedSize = Number(t.size && t.size > 0 ? t.size : t.total_size || 0);
+      downloadedBytes += dl;
+      committedBytes += Math.max(dl, selectedSize);
+    }
+    return {
+      ok: true,
+      activeCount: occupying.length,
+      movingCount,
+      downloadedBytes,
+      committedBytes,
+    };
   }
 
   async getAllActiveTorrents(): Promise<QBittorrentRawTorrent[]> {
