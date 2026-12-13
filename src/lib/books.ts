@@ -3,7 +3,7 @@ import path from 'node:path';
 import { stateDatabase } from '@/state/database';
 import { getServerConfig } from './config';
 import { resolveDefaultProfileId } from './music';
-import { BookshelfClient, type BookshelfBook, type BookshelfBookFile } from './bookshelf';
+import { BookshelfClient, type BookshelfBook, type BookshelfBookFile, type BookshelfCommand } from './bookshelf';
 import type { BookItem, BookRequestItem, BookProgress } from '@/types';
 
 export const safeBookId = (id: string) => /^\d{1,12}$/.test(id);
@@ -115,7 +115,7 @@ function syncBooksCatalog(books: BookshelfBook[], files: Map<number, BookshelfBo
       if (!bFiles.length) continue;
       validIds.push(b.id);
       const ranked = [...bFiles].sort((x, y) => (FORMAT_ORDER.indexOf(extOf(x.path)) + 99) % 99 - (FORMAT_ORDER.indexOf(extOf(y.path)) + 99) % 99);
-      const author = b.author?.authorName || b.authorTitle?.replace(/^(.*?), (.*?) .*$/, '$2 $1') || 'Unknown Author';
+      const author = authorOf(b, 'Unknown Author');
       upsert.run(b.id, b.foreignBookId || '', b.title || 'Book', author, ranked[0].path, now);
     }
     if (validIds.length > 0) {
@@ -126,6 +126,34 @@ function syncBooksCatalog(books: BookshelfBook[], files: Map<number, BookshelfBo
   } catch {
     // ignore catalog sync errors
   }
+}
+
+const FOREIGN_EDITION_SLUG = /-(?:chinese|japanese|korean|spanish|french|german|italian|portuguese|russian|arabic|turkish|polish|dutch|swedish|hindi)-edition(?:$|[/?#])/i;
+const SEARCH_EDITION_GRACE_MS = 15_000;
+const SEARCH_COMPLETE_GRACE_MS = 15_000;
+const SEARCH_TIMEOUT_MS = 5 * 60 * 1000;
+const DOWNLOADING_MISSING_TIMEOUT_MS = 2 * 60 * 1000;
+const REQUEST_LOOKUP_TIMEOUT_MS = 15 * 60 * 1000;
+
+function titleCaseLower(name: string): string {
+  return name === name.toLowerCase()
+    ? name.replace(/\b[a-z]/g, ch => ch.toUpperCase())
+    : name;
+}
+
+function authorOf(book: BookshelfBook, fallback = ''): string {
+  const raw = book.author?.authorName || book.authorTitle?.replace(/^(.*?), (.*?) .*$/, '$2 $1') || '';
+  return raw ? titleCaseLower(raw.trim()) : fallback;
+}
+
+function searchTier(book: BookshelfBook, query: string, inLibrary: boolean): number {
+  if (inLibrary) return 0;
+  const foreignMatch = book.links?.find(l => l.url && FOREIGN_EDITION_SLUG.test(l.url))?.url?.match(FOREIGN_EDITION_SLUG);
+  if (foreignMatch) {
+    const lang = foreignMatch[0].slice(1, foreignMatch[0].indexOf('-edition')).toLowerCase();
+    if (!query.toLowerCase().includes(lang)) return 2;
+  }
+  return (book.ratings?.votes || 0) > 0 ? 0 : 1;
 }
 
 const extOf = (file: string) => path.extname(file).slice(1).toLowerCase();
@@ -143,7 +171,7 @@ function toItem(book: BookshelfBook, files: BookshelfBookFile[], shelf: Set<numb
     id: book.id ? String(book.id) : '',
     foreignBookId: book.foreignBookId,
     title: book.title,
-    author: book.author?.authorName || book.authorTitle?.replace(/^(.*?), (.*?) .*$/, '$2 $1') || '',
+    author: authorOf(book),
     year: book.releaseDate ? Number(book.releaseDate.slice(0, 4)) || undefined : undefined,
     overview: book.overview || '',
     series: book.seriesTitle || '',
@@ -254,15 +282,22 @@ export async function getBook(id: string, profileId?: string): Promise<BookItem 
 export async function searchBooks(q: string, profileId?: string): Promise<{ books: BookItem[] }> {
   if (!q.trim()) return { books: [] };
   const pid = pidOf(profileId);
-  const [results, lib] = await Promise.all([client().lookupBooks(q.trim()), library()]);
+  const query = q.trim();
+  const [results, lib] = await Promise.all([client().lookupBooks(query), library()]);
   const shelf = shelfOf(pid);
   const known = new Map(lib.books.map(b => [b.foreignBookId, b]));
   const requests = new Map(requestRows(pid).map(r => [r.foreignBookId, r]));
-  return {
-    books: results.slice(0, 30).map(r => {
+  const ranked = results
+    .map((r, index) => {
       const local = known.get(r.foreignBookId);
-      return toItem(local ? { ...r, ...local, author: r.author || local.author } : r, local ? lib.files.get(local.id) || [] : [], shelf, requests.get(r.foreignBookId));
-    }),
+      const inLibrary = Boolean(local && (lib.files.get(local.id)?.length || 0) > 0);
+      return { r, local, index, tier: searchTier(r, query, inLibrary) };
+    })
+    .sort((a, b) => a.tier - b.tier || a.index - b.index);
+  return {
+    books: ranked.slice(0, 30).map(({ r, local }) =>
+      toItem(local ? { ...r, ...local, author: r.author || local.author } : r, local ? lib.files.get(local.id) || [] : [], shelf, requests.get(r.foreignBookId))
+    ),
   };
 }
 
@@ -462,6 +497,93 @@ export async function getBookQueue() {
   });
 }
 
+interface OpenBookRequestRow {
+  foreign_book_id: string;
+  book_id: number | null;
+  title: string;
+  author: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function latestBookSearchCommand(commands: BookshelfCommand[], bookId: number, sinceMs: number): BookshelfCommand | undefined {
+  let latest: BookshelfCommand | undefined;
+  let latestTime = -1;
+  for (const cmd of commands) {
+    if (cmd.name !== 'BookSearch' || !Array.isArray(cmd.body?.bookIds) || !cmd.body.bookIds.includes(bookId)) continue;
+    const cmdMs = Date.parse(cmd.ended || cmd.started || cmd.queued || '');
+    if (Number.isFinite(cmdMs) && cmdMs < sinceMs - 5000) continue;
+    const rankTime = Number.isFinite(cmdMs) ? cmdMs : sinceMs;
+    if (rankTime >= latestTime) {
+      latest = cmd;
+      latestTime = rankTime;
+    }
+  }
+  return latest;
+}
+
+async function failZeroEditionBook(
+  c: BookshelfClient,
+  bookId: number,
+  setStatus: (status: string, bookId?: number, error?: string) => void
+): Promise<boolean> {
+  const editions = await c.listEditions(bookId).catch(() => null);
+  if (!Array.isArray(editions) || editions.length > 0) return false;
+  await c.deleteBook(bookId).catch(() => undefined);
+  setStatus('failed', undefined, 'No supported edition available in Bookshelf (filtered by metadata profile)');
+  return true;
+}
+
+async function advanceExistingBook(
+  c: BookshelfClient,
+  r: OpenBookRequestRow,
+  book: BookshelfBook,
+  queued: Set<string>,
+  commands: BookshelfCommand[],
+  setStatus: (status: string, bookId?: number, error?: string) => void
+) {
+  const nowMs = Date.now();
+  const updatedAtMs = Date.parse(r.updated_at) || Date.parse(r.created_at) || nowMs;
+  if (r.status === 'requested') {
+    if (nowMs - updatedAtMs >= SEARCH_EDITION_GRACE_MS && await failZeroEditionBook(c, book.id, setStatus)) return;
+    await c.monitorBooks([book.id], true);
+    await c.searchBooks([book.id]);
+    setStatus('searching', book.id);
+    return;
+  }
+  if (queued.has(String(book.id))) {
+    if (r.status !== 'downloading') setStatus('downloading', book.id);
+    return;
+  }
+  if (r.status === 'downloading') {
+    if (nowMs - updatedAtMs > DOWNLOADING_MISSING_TIMEOUT_MS) {
+      setStatus('failed', book.id, 'Download was removed or failed before importing');
+    }
+    return;
+  }
+  const cmd = latestBookSearchCommand(commands, book.id, updatedAtMs);
+  if (cmd && (cmd.status === 'queued' || cmd.status === 'started')) return;
+  const cmdFailed = Boolean(cmd && (cmd.status === 'failed' || cmd.result === 'unsuccessful'));
+  if ((cmdFailed || nowMs - updatedAtMs >= SEARCH_EDITION_GRACE_MS) && await failZeroEditionBook(c, book.id, setStatus)) {
+    return;
+  }
+  if (cmdFailed) {
+    setStatus('failed', book.id, cmd?.message || 'Book search failed in Bookshelf');
+    return;
+  }
+  if (cmd && cmd.status === 'completed') {
+    const endedMs = Date.parse(cmd.ended || cmd.started || cmd.queued || '') || updatedAtMs;
+    if (nowMs - endedMs >= SEARCH_COMPLETE_GRACE_MS) {
+      setStatus('failed', book.id, 'No downloadable release found on Bookshelf indexers');
+    }
+    return;
+  }
+  if (nowMs - updatedAtMs > SEARCH_TIMEOUT_MS) {
+    setStatus('failed', book.id, 'No downloadable release found in Bookshelf');
+  }
+}
+
 let advancing = false;
 export async function advanceBookRequests() {
   if (advancing || !booksConfigured()) return;
@@ -473,31 +595,36 @@ export async function advanceBookRequests() {
     const lib = await library(true);
     const downloadedBooks = lib.books.filter(b => (lib.files.get(b.id)?.length || 0) > 0);
     reconcileRequestedBooks(downloadedBooks);
-    const open = requestRows().filter(r => ['requested', 'searching', 'downloading'].includes(r.status));
+    const open = db.prepare(`
+      SELECT foreign_book_id, book_id, title, author, status, created_at, updated_at
+      FROM book_requests
+      WHERE status IN ('requested', 'searching', 'downloading')
+      ORDER BY created_at DESC
+    `).all() as unknown as OpenBookRequestRow[];
     if (!open.length) return;
-    const queued = new Set((await c.queue().catch(() => [])).map(q => String(q.bookId)));
-    const set = (r: BookRequestItem, status: string, bookId?: number, error?: string) =>
-      db.prepare('UPDATE book_requests SET status = ?, book_id = COALESCE(?, book_id), error_message = ?, updated_at = ? WHERE foreign_book_id = ?')
-        .run(status, bookId ?? null, error ?? null, new Date().toISOString(), r.foreignBookId);
+    const [queuedItems, commands] = await Promise.all([
+      c.queue().catch(() => []),
+      open.some(r => r.status === 'searching') ? c.listCommands().catch(() => []) : Promise.resolve([] as BookshelfCommand[]),
+    ]);
+    const queued = new Set(queuedItems.map(q => String(q.bookId)));
     for (const r of open) {
+      const setStatus = (status: string, bookId?: number, error?: string) =>
+        db.prepare('UPDATE book_requests SET status = ?, book_id = COALESCE(?, book_id), error_message = ?, updated_at = ? WHERE foreign_book_id = ?')
+          .run(status, bookId ?? null, error ?? null, new Date().toISOString(), r.foreign_book_id);
       try {
-        const book = lib.books.find(b => b.foreignBookId === r.foreignBookId);
+        const book = lib.books.find(b => b.foreignBookId === r.foreign_book_id);
         if (book && (lib.files.get(book.id)?.length || 0) > 0) {
-          set(r, 'available', book.id);
-          const owner = (db.prepare('SELECT profile_id FROM book_requests WHERE foreign_book_id = ?').get(r.foreignBookId) as any)?.profile_id;
+          setStatus('available', book.id);
+          const owner = (db.prepare('SELECT profile_id FROM book_requests WHERE foreign_book_id = ?').get(r.foreign_book_id) as any)?.profile_id;
           if (owner) addBookToProfile(book.id, owner);
-          const requesters = db.prepare('SELECT profile_id FROM book_request_profiles WHERE foreign_book_id = ?').all(r.foreignBookId) as { profile_id: string }[];
+          const requesters = db.prepare('SELECT profile_id FROM book_request_profiles WHERE foreign_book_id = ?').all(r.foreign_book_id) as { profile_id: string }[];
           for (const req of requesters) {
             if (req.profile_id) addBookToProfile(book.id, req.profile_id);
           }
           continue;
         }
         if (book) {
-          if (r.status === 'requested') {
-            await c.monitorBooks([book.id], true);
-            await c.searchBooks([book.id]);
-            set(r, 'searching', book.id);
-          } else if (queued.has(String(book.id))) set(r, 'downloading', book.id);
+          await advanceExistingBook(c, r, book, queued, commands, setStatus);
           continue;
         }
         // Book is not in Bookshelf yet: add its author, which imports their catalogue asynchronously.
@@ -509,19 +636,35 @@ export async function advanceBookRequests() {
           existingAuthor = await c.addAuthor(wanted);
         }
         if (existingAuthor) {
-          const lookedUp = await c.lookupBooks(`${r.author} ${r.title}`).catch(() => []);
-          const targetBook = lookedUp.find(b => b.foreignBookId === r.foreignBookId);
+          const refreshedBooks = await c.listBooks().catch(() => []);
+          const importedBook = refreshedBooks.find(b => b.foreignBookId === r.foreign_book_id);
+          if (importedBook?.id) {
+            await c.monitorBooks([importedBook.id], true);
+            await c.searchBooks([importedBook.id]);
+            setStatus('searching', importedBook.id);
+            continue;
+          }
+          let lookedUp = await c.lookupBooks(`${r.author} ${r.title}`).catch(() => []);
+          let targetBook = lookedUp.find(b => b.foreignBookId === r.foreign_book_id);
+          if (!targetBook) {
+            lookedUp = await c.lookupBooks(r.title).catch(() => []);
+            targetBook = lookedUp.find(b => b.foreignBookId === r.foreign_book_id);
+          }
           if (targetBook) {
             const added = await c.addBook(targetBook, existingAuthor).catch(() => null);
             if (added?.id) {
-              set(r, 'searching', added.id);
+              setStatus('searching', added.id);
               continue;
             }
           }
         }
-        if (Date.now() - Date.parse(r.createdAt) > 15 * 60 * 1000) set(r, 'failed', undefined, 'Book was not found in the metadata catalogue');
+        if (Date.now() - Date.parse(r.created_at) > REQUEST_LOOKUP_TIMEOUT_MS) {
+          setStatus('failed', undefined, 'Book was not found in the metadata catalogue');
+        }
       } catch (error) {
-        if (Date.now() - Date.parse(r.createdAt) > 15 * 60 * 1000) set(r, 'failed', undefined, error instanceof Error ? error.message : 'Request failed');
+        if (Date.now() - Date.parse(r.created_at) > REQUEST_LOOKUP_TIMEOUT_MS) {
+          setStatus('failed', undefined, error instanceof Error ? error.message : 'Request failed');
+        }
       }
     }
     invalidateBooks();

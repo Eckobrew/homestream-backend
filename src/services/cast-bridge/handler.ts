@@ -28,7 +28,11 @@ export async function GET(request: HttpRequest): Promise<Response> {
   }
 
   if (sub === 'status') {
-    return HttpResponse.json({ localNetwork: true, status: sharedCastBridge.status });
+    try {
+      return HttpResponse.json({ localNetwork: true, status: await sharedCastBridge.refreshStatus() });
+    } catch (err) {
+      return HttpResponse.json({ error: err instanceof Error ? err.message : 'Cast status failed' }, { status: 502 });
+    }
   }
 
   return HttpResponse.json({ error: 'Not found' }, { status: 404 });
@@ -72,6 +76,7 @@ export async function POST(request: HttpRequest): Promise<Response> {
       });
       return HttpResponse.json({ ok: true, status });
     } catch (err) {
+      sharedCastBridge.disconnect();
       return HttpResponse.json(
         { error: err instanceof Error ? err.message : 'Failed to cast to device' },
         { status: 502 }

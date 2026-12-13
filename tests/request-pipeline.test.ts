@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app';
 import { SonarrClient } from '../src/lib/sonarr';
+import { RadarrClient } from '../src/lib/radarr';
 import { writeState, stateDatabase, closeStateDatabases } from '../src/state/database';
 
 test('request API dispatches monitored movie and season requests and reports upstream failures', async t => {
@@ -24,7 +25,7 @@ test('request API dispatches monitored movie and season requests and reports ups
     calls.push({ path, method: request.method!, body, query: new URL(request.url!, 'http://fixture').searchParams });
     reply.setHeader('content-type', 'application/json');
     if (path.endsWith('/command')) { reply.statusCode = failCommands ? 503 : 201; reply.end(JSON.stringify(failCommands ? { message: 'Fixture unavailable' } : { id: 1 })); }
-    else if (path.endsWith('/series/lookup')) reply.end(JSON.stringify([{ title: 'Explicit TVDB Fixture', tvdbId: 202, seasons: [] }]));
+    else if (path.endsWith('/series/lookup')) reply.end(JSON.stringify([{ title: 'Explicit TVDB Fixture', tvdbId: 202, seasons: [{ seasonNumber: 0 }, { seasonNumber: 1 }, { seasonNumber: 2 }] }]));
     else if (request.method === 'POST' && path.endsWith('/series')) reply.end(JSON.stringify({ ...body, id: 9 }));
     else if (request.method === 'PUT') reply.end(JSON.stringify(body));
     else if (path.endsWith('/movie')) reply.end(JSON.stringify([{ id: 7, title: 'Fixture Movie', tmdbId: 707, monitored: false, qualityProfileId: 1 }]));
@@ -44,6 +45,14 @@ test('request API dispatches monitored movie and season requests and reports ups
     return { response, body: await response.json() };
   }
   try {
+    await t.test('torrent discovery leaves movies and series unmonitored without starting searches', async () => {
+      calls.length = 0;
+      const movie = await new RadarrClient().ensureMovie(707);
+      const series = await new SonarrClient().findSeries(808);
+      assert.equal(movie?.monitored, false);
+      assert.equal(series?.monitored, false);
+      assert.equal(calls.some(c => c.method === 'PUT' || c.path.endsWith('/command')), false);
+    });
     await t.test('movie requests enable monitoring before search', async () => {
       const { response, body } = await request('movie', 707);
       assert.equal(response.status, 200); assert.equal(body.success, true);
@@ -73,6 +82,26 @@ test('request API dispatches monitored movie and season requests and reports ups
       assert.deepEqual(update?.body.seasons.map((s: any) => [s.seasonNumber, s.monitored]), [[1, false], [2, true]]);
       const commands = calls.filter(c => c.path.endsWith('/command')).map(c => c.body);
       assert.deepEqual(commands, [{ name: 'SeasonSearch', seriesId: 8, seasonNumber: 2 }]);
+    });
+    await t.test('new download requests are monitored from creation to avoid the Sonarr post-add race', async () => {
+      calls.length = 0;
+      const result = await new SonarrClient().requestSeries(202, [2], 3);
+      assert.equal(result.success, true);
+      const add = calls.find(c => c.method === 'POST' && c.path.endsWith('/series'));
+      assert.equal(add?.body.monitored, true);
+      assert.equal(add?.body.qualityProfileId, 3);
+      assert.deepEqual(add?.body.seasons.map((s: any) => [s.seasonNumber, s.monitored]), [[0, false], [1, false], [2, true]]);
+      assert.equal(add?.body.addOptions.searchForMissingEpisodes, false);
+      const update = calls.find(c => c.method === 'PUT');
+      assert.deepEqual(update?.body.seasons, add?.body.seasons);
+    });
+    await t.test('new torrent discovery stays unmonitored', async () => {
+      calls.length = 0;
+      await new SonarrClient().findSeries(202);
+      const add = calls.find(c => c.method === 'POST' && c.path.endsWith('/series'));
+      assert.equal(add?.body.monitored, false);
+      assert.equal(add?.body.addOptions.searchForMissingEpisodes, false);
+      assert.equal(calls.some(c => c.method === 'PUT' || c.path.endsWith('/command')), false);
     });
     await t.test('TV search rejection is not reported as successful', async () => {
       failCommands = true;

@@ -120,7 +120,29 @@ export class SonarrClient {
     }
   }
 
-  async findSeries(titleOrTvdb: string | number): Promise<SonarrSeries | null> {
+  async getRootFolderPath(fallback = '/tv'): Promise<string> {
+    if (!this.isConfigured()) return fallback;
+    try {
+      const res = await fetch(`${this.baseUrl}/api/v3/rootfolder`, {
+        headers: this.getHeaders(),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return fallback;
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        const first = data.find((f: any) => typeof f?.path === 'string' && f.path.trim());
+        if (first) return first.path;
+      }
+    } catch {
+      // Fall back to default path
+    }
+    return fallback;
+  }
+
+  async findSeries(
+    titleOrTvdb: string | number,
+    downloadRequest?: { seasons?: number[]; qualityProfileId?: number }
+  ): Promise<SonarrSeries | null> {
     const all = await this.getAllSeries();
     if (typeof titleOrTvdb === 'number') {
       const byTvdb = all.find(s => s.tvdbId === titleOrTvdb);
@@ -146,18 +168,28 @@ export class SonarrClient {
       if (!Array.isArray(lookupList) || lookupList.length === 0) return null;
       const found = lookupList[0];
 
-      // Add unmonitored so Sonarr doesn't auto-download
+      const rootFolderPath = found.rootFolderPath || (await this.getRootFolderPath('/tv'));
+
+      // Add download requests with their final monitoring state. Sonarr's asynchronous
+      // post-add processing can otherwise overwrite an immediate monitoring PUT.
+      // Torrent discovery still adds unmonitored without starting a search.
       const addRes = await fetch(`${this.baseUrl}/api/v3/series`, {
         method: 'POST',
         headers: this.getHeaders(),
         body: JSON.stringify({
           ...found,
-          monitored: false,
+          monitored: Boolean(downloadRequest),
+          seasons: downloadRequest ? found.seasons?.map((season: { seasonNumber: number }) => ({
+            ...season,
+            monitored: downloadRequest.seasons
+              ? downloadRequest.seasons.includes(season.seasonNumber)
+              : season.seasonNumber > 0,
+          })) : found.seasons,
           addOptions: {
             searchForMissingEpisodes: false,
           },
-          rootFolderPath: found.rootFolderPath || '/tv',
-          qualityProfileId: getServerConfig().sonarrQualityProfileId || found.qualityProfileId || 1,
+          rootFolderPath,
+          qualityProfileId: downloadRequest?.qualityProfileId || getServerConfig().sonarrQualityProfileId || found.qualityProfileId || 1,
         }),
         signal: AbortSignal.timeout(15000),
       });
@@ -174,10 +206,10 @@ export class SonarrClient {
     qualityProfileId?: number
   ): Promise<{ success: boolean; error?: string; series?: SonarrSeries }> {
     if (!this.isConfigured()) return { success: false, error: 'Sonarr is not configured' };
-    const series = await this.findSeries(titleOrTvdb);
-    if (!series?.id) return { success: false, error: 'Series not found in Sonarr' };
     const selected = Array.isArray(seasons) ? [...new Set(seasons.filter(n => Number.isInteger(n) && n >= 0))] : undefined;
     if (selected && !selected.length) return { success: false, error: 'Choose at least one season' };
+    const series = await this.findSeries(titleOrTvdb, { seasons: selected, qualityProfileId });
+    if (!series?.id) return { success: false, error: 'Series not found in Sonarr' };
     const updatedSeasons = series.seasons?.map(season => ({
       ...season,
       monitored: (selected ? selected.includes(season.seasonNumber) : season.seasonNumber > 0) ||

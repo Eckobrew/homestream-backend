@@ -129,6 +129,25 @@ export class RadarrClient {
     }
   }
 
+  async getRootFolderPath(fallback = '/movies'): Promise<string> {
+    if (!this.isConfigured()) return fallback;
+    try {
+      const res = await fetch(`${this.baseUrl}/api/v3/rootfolder`, {
+        headers: this.getHeaders(),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return fallback;
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        const first = data.find((f: any) => typeof f?.path === 'string' && f.path.trim());
+        if (first) return first.path;
+      }
+    } catch {
+      // Fall back to default path
+    }
+    return fallback;
+  }
+
   async ensureMovie(tmdbId: number): Promise<RadarrMovie | null> {
     const existing = await this.getMovieByTmdb(tmdbId);
     if (existing) return existing;
@@ -137,6 +156,7 @@ export class RadarrClient {
     if (!lookup) return null;
 
     try {
+      const rootFolderPath = lookup.rootFolderPath || (await this.getRootFolderPath('/movies'));
       // Add unmonitored so Radarr does not auto-download to disk
       const payload = {
         ...lookup,
@@ -144,7 +164,7 @@ export class RadarrClient {
         addOptions: {
           searchForMovie: false,
         },
-        rootFolderPath: lookup.rootFolderPath || '/movies',
+        rootFolderPath,
         qualityProfileId: getServerConfig().radarrQualityProfileId || lookup.qualityProfileId || 1,
       };
 
@@ -170,13 +190,14 @@ export class RadarrClient {
       const lookup = await this.lookupMovie(tmdbId);
       if (!lookup) return { success: false, error: 'Movie not found on TMDB / Radarr' };
 
+      const rootFolderPath = lookup.rootFolderPath || (await this.getRootFolderPath('/movies'));
       const payload = {
         ...lookup,
         monitored: true,
         addOptions: {
           searchForMovie: true,
         },
-        rootFolderPath: lookup.rootFolderPath || '/movies',
+        rootFolderPath,
         qualityProfileId: qualityProfileId || getServerConfig().radarrQualityProfileId || lookup.qualityProfileId || 1,
       };
 

@@ -168,6 +168,7 @@ export class CastBridgeClient {
     this.transportId = '';
     this.sessionId = '';
     this.mediaSessionId = null;
+    this.buffer = Buffer.alloc(0);
 
     await new Promise<void>((resolve, reject) => {
       const sock = tls.connect(
@@ -180,6 +181,7 @@ export class CastBridgeClient {
       sock.once('error', reject);
       sock.on('data', (chunk) => this.onData(chunk));
       sock.on('close', () => {
+        if (this.socket !== sock) return;
         this.cleanupTimers();
         this.status = { connected: false };
       });
@@ -214,9 +216,10 @@ export class CastBridgeClient {
     });
 
     const apps = ((launchResp.status as Record<string, unknown> | undefined)?.applications as Array<Record<string, unknown>> | undefined) || [];
-    const app = apps.find((a) => a.appId === appId) || apps[0];
+    const app = apps.find((a) => a.appId === appId);
     if (!app || typeof app.transportId !== 'string') {
-      throw new Error('Failed to launch Cast receiver application');
+      const reason = typeof launchResp.reason === 'string' && /^[A-Z_]+$/.test(launchResp.reason) ? `: ${launchResp.reason}` : '';
+      throw new Error(`Failed to launch Cast receiver application${reason}`);
     }
     this.transportId = app.transportId;
     this.sessionId = typeof app.sessionId === 'string' ? app.sessionId : '';
@@ -240,8 +243,23 @@ export class CastBridgeClient {
       currentTime: Math.max(0, opts.currentTime || 0),
     });
 
+    if (loadResp.type !== 'MEDIA_STATUS' || !Array.isArray(loadResp.status) || !loadResp.status.length) {
+      throw new Error(`Chromecast failed to load media: ${String(loadResp.type || 'empty response')}`);
+    }
     this.updateMediaStatus(loadResp);
+    const initial = loadResp.status[0] as Record<string, unknown>;
+    if (initial.playerState === 'IDLE' && initial.idleReason === 'ERROR') {
+      throw new Error('Chromecast could not play the media stream');
+    }
     this.status.title = opts.title;
+    return this.status;
+  }
+
+  async refreshStatus(): Promise<CastBridgeStatus> {
+    if (this.status.connected && this.transportId && this.mediaSessionId !== null) {
+      const response = await this.sendRequest(this.transportId, NS_MEDIA, { type: 'GET_STATUS', mediaSessionId: this.mediaSessionId });
+      this.updateMediaStatus(response);
+    }
     return this.status;
   }
 
@@ -386,7 +404,9 @@ export class CastBridgeClient {
       this.mediaSessionId = first.mediaSessionId;
     }
     if (typeof first.playerState === 'string') {
-      this.status.playerState = first.playerState as CastBridgeStatus['playerState'];
+      const extended = first.extendedStatus as Record<string, unknown> | undefined;
+      this.status.playerState = first.playerState === 'IDLE' && extended?.playerState === 'LOADING'
+        ? 'BUFFERING' : first.playerState as CastBridgeStatus['playerState'];
     }
     if (typeof first.currentTime === 'number') {
       this.status.currentTime = first.currentTime;

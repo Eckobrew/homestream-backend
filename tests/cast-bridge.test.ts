@@ -90,6 +90,14 @@ test('CastBridgeClient end-to-end TLS CastV2 session (connect -> launch -> load 
                 ],
               },
             });
+          } else if (payload.type === 'LOAD' && (payload.media as { contentId?: string }).contentId?.endsWith('/broken')) {
+            reply({ type: 'LOAD_FAILED', requestId: payload.requestId });
+          } else if (payload.type === 'LOAD' && (payload.media as { contentId?: string }).contentId?.endsWith('/loading')) {
+            reply({ type: 'MEDIA_STATUS', requestId: payload.requestId, status: [{ mediaSessionId: 42, playerState: 'IDLE', extendedStatus: { playerState: 'LOADING' }, currentTime: 0 }] });
+          } else if (payload.type === 'LOAD' && (payload.media as { contentId?: string }).contentId?.endsWith('/decode-error')) {
+            reply({ type: 'MEDIA_STATUS', requestId: payload.requestId, status: [{ mediaSessionId: 42, playerState: 'IDLE', idleReason: 'ERROR' }] });
+          } else if (payload.type === 'GET_STATUS') {
+            reply({ type: 'MEDIA_STATUS', requestId: payload.requestId, status: [{ mediaSessionId: 42, playerState: 'PLAYING', currentTime: 45 }] });
           } else if (payload.type === 'LOAD') {
             reply({
               type: 'MEDIA_STATUS',
@@ -132,6 +140,13 @@ test('CastBridgeClient end-to-end TLS CastV2 session (connect -> launch -> load 
     assert.equal(loaded.playerState, 'PLAYING');
     assert.equal(loaded.currentTime, 10);
 
+    const starting = await client.launchAndLoad({ contentUrl: 'http://fixture/loading', contentType: 'video/mp4', title: 'Starting' });
+    assert.equal(starting.connected, true);
+    assert.equal(starting.playerState, 'BUFFERING');
+
+    const refreshed = await client.refreshStatus();
+    assert.equal(refreshed.currentTime, 45);
+
     const paused = await client.control('pause');
     assert.equal(paused.playerState, 'PAUSED');
 
@@ -140,6 +155,10 @@ test('CastBridgeClient end-to-end TLS CastV2 session (connect -> launch -> load 
 
     const vol = await client.control('volume', 0.6);
     assert.equal(vol.volume, 0.6);
+
+    await assert.rejects(client.launchAndLoad({ contentUrl: 'http://fixture/decode-error', contentType: 'video/mp4', title: 'Decode error' }), /could not play/);
+
+    await assert.rejects(client.launchAndLoad({ contentUrl: 'http://fixture/broken', contentType: 'video/mp4', title: 'Broken' }), /LOAD_FAILED/);
 
     const stopped = await client.control('stop');
     assert.equal(stopped.connected, false);

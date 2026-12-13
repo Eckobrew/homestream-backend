@@ -101,11 +101,13 @@ test('non-admin linked profile can Start Over/Hide via viewer progress route and
     const adminRes = await app.inject({ method: 'POST', url: '/api/mobile/v1/native/library', headers, payload: { action: 'pruneCaches' } });
     assert.equal(adminRes.statusCode, 403);
 
-    // Ep 1 is watched, Ep 2 is in progress via actual /api/mobile/v1/progress route (without passing seriesId)
+    // Seed an already watched episode; position reports alone must not mark it watched.
+    // Ep 2 is in progress via the actual route without passing seriesId.
     db.prepare(`INSERT INTO native_media_files (id, item_id, episode_id, file_path, file_size, library_id, duration_ticks, updated_at) VALUES ('nat-f-e1', 'nat-s-1', 'nat-e-1', '/tmp/e1.mp4', 1000, 'lib-1', 1000, ?)`).run(now);
     db.prepare(`INSERT INTO native_media_files (id, item_id, episode_id, file_path, file_size, library_id, duration_ticks, updated_at) VALUES ('nat-f-e2', 'nat-s-1', 'nat-e-2', '/tmp/e2.mp4', 1000, 'lib-1', 1000, ?)`).run(now);
     const p1 = await app.inject({ method: 'POST', url: '/api/mobile/v1/progress', headers, payload: { itemId: 'nat-e-1', positionTicks: 950, isPaused: false, isStopped: true } });
     assert.equal(p1.statusCode, 200);
+    db.prepare('UPDATE native_watch_history SET played = 1, position_ticks = 0 WHERE profile_id = ? AND item_id = ?').run('jf-linked-viewer', 'nat-e-1');
     const p2 = await app.inject({ method: 'POST', url: '/api/mobile/v1/progress', headers, payload: { itemId: 'nat-e-2', positionTicks: 500, isPaused: true, isStopped: true } });
     assert.equal(p2.statusCode, 200);
 

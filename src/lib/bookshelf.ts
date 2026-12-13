@@ -2,6 +2,26 @@ import { fetch } from '@/upstream';
 import { getServerConfig, sanitizeUrl } from './config';
 
 export interface BookshelfImage { url?: string; remoteUrl?: string; coverType?: string }
+export interface BookshelfLink { url?: string; name?: string }
+export interface BookshelfEdition {
+  id: number;
+  bookId: number;
+  foreignEditionId?: string;
+  title?: string;
+  monitored?: boolean;
+}
+export interface BookshelfCommand {
+  id: number;
+  name: string;
+  commandName?: string;
+  status?: string;
+  result?: string;
+  message?: string;
+  body?: { bookIds?: number[]; [key: string]: unknown };
+  queued?: string;
+  started?: string;
+  ended?: string;
+}
 export interface BookshelfBook {
   id: number;
   title: string;
@@ -15,11 +35,13 @@ export interface BookshelfBook {
   genres?: string[];
   pageCount?: number;
   monitored?: boolean;
+  added?: string;
   images?: BookshelfImage[];
+  links?: BookshelfLink[];
   remoteCover?: string;
   author?: { id?: number; authorName?: string; foreignAuthorId?: string };
   statistics?: { bookFileCount?: number; sizeOnDisk?: number };
-  ratings?: { value?: number; votes?: number };
+  ratings?: { value?: number; votes?: number; popularity?: number };
 }
 export interface BookshelfAuthor { id: number; authorName: string; foreignAuthorId: string; [key: string]: unknown }
 export interface BookshelfBookFile { id: number; bookId: number; path: string; size: number; quality?: { quality?: { name?: string } } }
@@ -116,6 +138,11 @@ export class BookshelfClient {
   }
   monitorBooks(bookIds: number[], monitored: boolean) { return this.request<unknown>('PUT', '/book/monitor', { bookIds, monitored }); }
   searchBooks(bookIds: number[]) { return this.request<unknown>('POST', '/command', { name: 'BookSearch', bookIds }); }
+  listEditions(bookId: number) { return this.request<BookshelfEdition[]>('GET', `/edition?bookId=${bookId}`); }
+  deleteBook(bookId: number, deleteFiles = false) {
+    return this.request<unknown>('DELETE', `/book/${bookId}?deleteFiles=${deleteFiles ? 'true' : 'false'}`);
+  }
+  listCommands() { return this.request<BookshelfCommand[]>('GET', '/command'); }
   async addBook(lookupBook: BookshelfBook, author: BookshelfAuthor): Promise<BookshelfBook> {
     return this.request<BookshelfBook>('POST', '/book', {
       ...lookupBook,
