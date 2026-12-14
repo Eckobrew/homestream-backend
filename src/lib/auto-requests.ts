@@ -1,4 +1,5 @@
-import { statfs } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { statfs, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { readState, stateDatabase } from '@/state/database';
 import { RadarrClient } from './radarr';
@@ -115,6 +116,7 @@ export interface AutoRequestDeps {
   qbit?: Pick<QBittorrentClient, 'isConfigured' | 'getDownloadingTorrents'> & Partial<Pick<QBittorrentClient, 'getIncompleteVolumeUsage'>>;
   tmdb?: Pick<TmdbClient, 'isConfigured' | 'getTvdbId' | 'getTvDetails'>;
   getDiskSpace?: () => Promise<{ freeBytes: number; totalBytes: number; mountPath: string }>;
+  getIncompleteDiskSpace?: () => Promise<{ freeBytes: number; totalBytes: number } | null>;
   nowMs?: number;
 }
 
@@ -169,6 +171,8 @@ function database() {
       last_watched_at INTEGER NOT NULL DEFAULT 0,
       evicted_at INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS auto_request_reservations (media_key TEXT PRIMARY KEY, bytes INTEGER NOT NULL, created INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS auto_request_cycle_lease (id INTEGER PRIMARY KEY, token TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS auto_request_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       created_at INTEGER NOT NULL,
@@ -182,6 +186,31 @@ function database() {
     initialized.add(db);
   }
   return db;
+}
+
+/** Pending requests reserve capacity even before Arr/qBittorrent reports their bytes. */
+function reservedBytes(item: AutoManagedItem): number {
+  return Math.max(item.sizeBytes, item.state === 'requested'
+    ? (item.mediaType === 'movie' ? MOVIE_INCOMPLETE_RESERVE_BYTES : TV_INCOMPLETE_RESERVE_BYTES) : 0);
+}
+
+async function incompleteDiskSpace(): Promise<{ freeBytes: number; totalBytes: number } | null> {
+  // Must refer to the separate incomplete filesystem, never the NAS download destination.
+  const path = process.env.HOMESTREAM_INCOMPLETE_VOLUME_PATH;
+  const telemetry = process.env.HOMESTREAM_INCOMPLETE_TELEMETRY_FILE;
+  try {
+    // A host-side collector can report CT109 filesystem AND underlying thin-pool capacity.
+    if (telemetry) {
+      const raw = JSON.parse(await readFile(telemetry, 'utf8'));
+      if (!Number.isFinite(raw.observedAt) || Date.now() - raw.observedAt > 60000 || raw.observedAt > Date.now() + 5000 ||
+          !Number.isFinite(raw.freeBytes) || !Number.isFinite(raw.totalBytes) ||
+          !Number.isFinite(raw.thinPoolFreeBytes) || raw.thinPoolFreeBytes < 0) return null;
+      return { freeBytes: Math.min(raw.freeBytes, raw.thinPoolFreeBytes), totalBytes: raw.totalBytes };
+    }
+    if (!path) return null;
+    const info = await statfs(path);
+    return { freeBytes: Number(info.bavail) * Number(info.bsize), totalBytes: Number(info.blocks) * Number(info.bsize) };
+  } catch { return null; }
 }
 
 const clampNum = (raw: unknown, fallback: number, min: number, max: number, integer = true): number => {
@@ -542,9 +571,9 @@ export async function runAutoStorageCleanup(
   const now = deps.nowMs ?? Date.now();
   await syncAutoManagedSizes(deps);
   const disk = await (deps.getDiskSpace || measureMediaDiskSpace)();
-  const active = listAutoManagedMedia().filter(i => i.state !== 'evicted' && !i.pinned);
-  let totalAutoBytes = active.reduce((sum, i) => sum + i.sizeBytes, 0);
-  let movieAutoBytes = active.filter(i => i.mediaType === 'movie').reduce((sum, i) => sum + i.sizeBytes, 0);
+  const active = listAutoManagedMedia().filter(i => i.state !== 'evicted');
+  let totalAutoBytes = active.reduce((sum, i) => sum + reservedBytes(i), 0);
+  let movieAutoBytes = active.filter(i => i.mediaType === 'movie').reduce((sum, i) => sum + reservedBytes(i), 0);
   let freeBytes = disk.freeBytes;
 
   const budgetBytes = settings.storageBudgetGb * GIB;
@@ -554,7 +583,7 @@ export async function runAutoStorageCleanup(
   const evicted: string[] = [];
   let freedBytes = 0;
 
-  const enriched = active.map(item => ({ item, status: inspectItemWatchStatus(item) }));
+  const enriched = active.filter(item => !item.pinned).map(item => ({ item, status: inspectItemWatchStatus(item) }));
 
   // Pass 1: Time-based retention cleanup (watched movies, watched seasons, stale untouched movies).
   for (const { item, status } of enriched) {
@@ -635,6 +664,15 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
   const settings = getAutoRequestSettings();
   const now = deps.nowMs ?? Date.now();
   const requested: string[] = [];
+  const leaseDb = database();
+  const token = randomUUID();
+  const claim = leaseDb.prepare(`INSERT INTO auto_request_cycle_lease VALUES(1,?,?)
+    ON CONFLICT(id) DO UPDATE SET token=excluded.token, expires=excluded.expires
+    WHERE expires<?`).run(token, Date.now() + 120000, Date.now());
+  if (!claim.changes) return { requested, evicted: [], skippedReason: 'Another auto-request cycle is running' };
+  const heartbeat = setInterval(() => leaseDb.prepare('UPDATE auto_request_cycle_lease SET expires=? WHERE id=1 AND token=?')
+    .run(Date.now() + 120000, token), 30000);
+  heartbeat.unref();
 
   try {
     const cleanup = await runAutoStorageCleanup(settings, deps);
@@ -644,10 +682,12 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
 
     const disk = await (deps.getDiskSpace || measureMediaDiskSpace)();
     const active = listAutoManagedMedia().filter(i => i.state !== 'evicted');
-    const totalAutoBytes = active.reduce((sum, i) => sum + i.sizeBytes, 0);
+    const unconfirmed = database().prepare('SELECT media_key, bytes FROM auto_request_reservations').all() as Array<{media_key: string; bytes: number}>;
+    const unconfirmedBytes = unconfirmed.reduce((sum, r) => sum + r.bytes, 0);
+    const totalAutoBytes = active.reduce((sum, i) => sum + reservedBytes(i), 0) + unconfirmedBytes;
     const movieAutoBytes = active
       .filter(i => i.mediaType === 'movie')
-      .reduce((sum, i) => sum + (i.sizeBytes > 0 ? i.sizeBytes : (i.state === 'requested' ? 4 * GIB : 0)), 0);
+      .reduce((sum, i) => sum + reservedBytes(i), 0) + unconfirmed.filter(r => r.media_key.startsWith('movie:')).reduce((sum, r) => sum + r.bytes, 0);
 
     if (disk.totalBytes > 0 && disk.freeBytes < settings.minFreeSpaceGb * GIB) {
       observeRecommendation('auto-request', 'disk-floor', performance.now() - started);
@@ -689,8 +729,17 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
         skippedReason: `Paused: /incomplete has ${(incomplete.committedBytes / GIB).toFixed(1)} GB committed (cap ${settings.maxIncompleteGb} GB — keeping headroom for user requests & other downloads)`,
       };
     }
+    const physical = await (deps.getIncompleteDiskSpace || incompleteDiskSpace)();
+    if (!physical || !Number.isFinite(physical.freeBytes) || !Number.isFinite(physical.totalBytes) || physical.totalBytes <= 0) {
+      return { requested, evicted: cleanup.evicted, skippedReason: 'Paused: separate /incomplete filesystem headroom is unavailable' };
+    }
+    const pendingBytes = active.filter(i => i.state === 'requested').reduce((sum, i) => sum + reservedBytes(i), 0) + unconfirmedBytes;
+    // Conservatively double-count requests already visible to qBittorrent until import completes.
+    const protectedBytes = Math.max(0, physical.totalBytes - incompleteLimitBytes);
     const canFitIncomplete = (reserveBytes: number) =>
-      incomplete.committedBytes === 0 || incomplete.committedBytes + reserveBytes <= incompleteLimitBytes;
+      incomplete.committedBytes + pendingBytes + reserveBytes <= incompleteLimitBytes &&
+      physical.freeBytes - pendingBytes - reserveBytes >= protectedBytes &&
+      totalAutoBytes + reserveBytes <= settings.storageBudgetGb * GIB;
     let incompleteSkippedReason: string | undefined;
 
     if (settings.staggerMinutes > 0) {
@@ -811,12 +860,15 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
             continue;
           }
 
+          if (unconfirmed.some(r => r.media_key === mediaKey)) continue;
+          db.prepare('INSERT INTO auto_request_reservations VALUES(?,?,?)').run(mediaKey, TV_INCOMPLETE_RESERVE_BYTES, now);
           const res = await sonarr.requestSeries(tvdbId || show.title, [target.season], getServerConfig().sonarrQualityProfileId);
           if (res.success) {
             db.prepare(`INSERT OR REPLACE INTO auto_managed_media
               (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
               VALUES(?,?,?,?,?,?,?,?,?,?,0,'requested',0,?,?,0)`)
               .run(mediaKey, 'tv', show.tmdbId, tvdbId ?? null, res.series?.id ?? null, target.season, `${show.title} — Season ${target.season}`, show.profileId, target.reason, show.episodes.size, now, show.lastAt);
+            db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(mediaKey);
             logEvent('request', mediaKey, `${show.title} — Season ${target.season}`, target.reason, 0, false, now);
             activeKeys.add(mediaKey);
             requested.push(mediaKey);
@@ -847,7 +899,7 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
       ).get(startOfUtcDay) as { n: number } | undefined)?.n || 0);
 
       const dailyAllowance = Math.max(0, settings.maxMoviesPerDay - requestedToday);
-      const needsRotation = activeMovies >= settings.maxAutoManagedMovies || movieAutoBytes >= settings.movieStorageBudgetGb * GIB;
+      const needsRotation = activeMovies >= settings.maxAutoManagedMovies || movieAutoBytes + MOVIE_INCOMPLETE_RESERVE_BYTES > settings.movieStorageBudgetGb * GIB;
       const rotatableMovies = needsRotation && settings.movieRotationDays > 0
         ? activeMovieItems
           .filter(item => !item.pinned)
@@ -915,17 +967,27 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
           const existingRadarr = await radarr.getMovieByTmdb(tmdbId).catch(() => null);
           if (existingRadarr?.monitored || existingRadarr?.hasFile) continue;
 
+          if (needsRotation) {
+            // Free enough capacity, rather than assuming replacing one file always fits.
+            let projected = movieAutoBytes;
+            for (const entry of rotatableMovies) projected -= reservedBytes(entry.item);
+            if (projected + MOVIE_INCOMPLETE_RESERVE_BYTES > settings.movieStorageBudgetGb * GIB) break;
+          }
           const reason = `Top recommendation (rating ${(cand.item.communityRating || 0).toFixed(1)}, score ${cand.confidence.toFixed(2)})`;
           if (needsRotation) {
-            const toRotate = rotatableMovies.shift();
-            if (!toRotate) break;
+            let remainingBytes = movieAutoBytes;
+            while (rotatableMovies.length && (remainingBytes + MOVIE_INCOMPLETE_RESERVE_BYTES > settings.movieStorageBudgetGb * GIB || activeMovies >= settings.maxAutoManagedMovies && remainingBytes === movieAutoBytes)) {
+            const toRotate = rotatableMovies.shift()!;
             const ageDays = Math.max(1, Math.floor((now - toRotate.item.requestedAt) / 86_400_000));
             const rotReason = toRotate.status.watched
               ? `Rotated out watched movie to bring in fresher pick: ${cand.item.title}`
               : `Rotated out after ${ageDays}d to bring in fresher pick: ${cand.item.title}`;
             const evictedOk = await evictAutoManagedItem(toRotate.item.mediaKey, rotReason, deps, settings.dryRun);
-            if (!evictedOk) break;
+            if (!evictedOk) return { requested, evicted: cleanup.evicted, skippedReason: 'Movie rotation failed' };
             cleanup.evicted.push(toRotate.item.mediaKey);
+            remainingBytes -= reservedBytes(toRotate.item);
+            }
+            if (remainingBytes + MOVIE_INCOMPLETE_RESERVE_BYTES > settings.movieStorageBudgetGb * GIB) break;
           }
           if (settings.dryRun) {
             logEvent('request', mediaKey, cand.item.title, `${reason} (dry run)`, 0, true, now);
@@ -934,12 +996,15 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
             continue;
           }
 
+          if (unconfirmed.some(r => r.media_key === mediaKey)) continue;
+          db.prepare('INSERT INTO auto_request_reservations VALUES(?,?,?)').run(mediaKey, MOVIE_INCOMPLETE_RESERVE_BYTES, now);
           const res = await radarr.requestMovie(tmdbId, getServerConfig().radarrQualityProfileId);
           if (res.success) {
             db.prepare(`INSERT OR REPLACE INTO auto_managed_media
               (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
               VALUES(?,?,?,NULL,?,NULL,?,?,?,?,0,'requested',0,?,0,0)`)
               .run(mediaKey, 'movie', tmdbId, res.movie?.id || null, cand.item.title, cand.profileId, reason, cand.confidence, now);
+            db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(mediaKey);
             logEvent('request', mediaKey, cand.item.title, reason, 0, false, now);
             activeKeys.add(mediaKey);
             requested.push(mediaKey);
@@ -959,6 +1024,9 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
   } catch (err) {
     observeRecommendation('auto-request', 'failed', performance.now() - started);
     throw err;
+  } finally {
+    clearInterval(heartbeat);
+    leaseDb.prepare('DELETE FROM auto_request_cycle_lease WHERE id=1 AND token=?').run(token);
   }
 }
 
@@ -968,8 +1036,8 @@ export async function autoRequestStatus(deps: AutoRequestDeps = {}) {
   const disk = await (deps.getDiskSpace || measureMediaDiskSpace)();
   const items = listAutoManagedMedia();
   const active = items.filter(i => i.state !== 'evicted');
-  const autoManagedBytes = active.reduce((sum, i) => sum + i.sizeBytes, 0);
-  const movieAutoBytes = active.filter(i => i.mediaType === 'movie').reduce((sum, i) => sum + i.sizeBytes, 0);
+  const autoManagedBytes = active.reduce((sum, i) => sum + reservedBytes(i), 0);
+  const movieAutoBytes = active.filter(i => i.mediaType === 'movie').reduce((sum, i) => sum + reservedBytes(i), 0);
   const tvAutoBytes = active.filter(i => i.mediaType === 'tv').reduce((sum, i) => sum + i.sizeBytes, 0);
   const qbit = deps.qbit || new QBittorrentClient();
   const incomplete = await readIncompleteUsage(qbit);

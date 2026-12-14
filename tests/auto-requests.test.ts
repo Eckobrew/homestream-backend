@@ -34,6 +34,7 @@ test.after(() => {
 
 const GIB = 1024 ** 3;
 const healthyDisk = async () => ({ freeBytes: 800 * GIB, totalBytes: 1200 * GIB, mountPath: '/movies' });
+const incompleteDisk = async () => ({ freeBytes: 187 * GIB, totalBytes: 188 * GIB });
 const idleQbit = { isConfigured: () => true, getDownloadingTorrents: async () => [] };
 
 test('TV binge trigger requests rest of season, staggers downloads, and pauses when incomplete queue is busy', async () => {
@@ -70,18 +71,18 @@ test('TV binge trigger requests rest of season, staggers downloads, and pauses w
 
   // Busy incomplete queue pauses auto-requesting
   const busyQbit = { isConfigured: () => true, getDownloadingTorrents: async () => [{ hash: 'a' }, { hash: 'b' }] as never };
-  const paused = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: busyQbit, getDiskSpace: healthyDisk, nowMs: now });
+  const paused = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: busyQbit, getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk, nowMs: now });
   assert.equal(paused.requested.length, 0);
   assert.match(paused.skippedReason || '', /incomplete.*download/);
 
   // Idle queue allows requesting Will Trent Season 2
-  const active = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now });
+  const active = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: idleQbit, getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk, nowMs: now });
   assert.deepEqual(active.requested, ['tv:208569:s2']);
   assert.equal(sonarrCalls.length, 1);
   assert.deepEqual(sonarrCalls[0], { tvdb: 418716, seasons: [2] });
 
   // Stagger cooldown blocks immediate follow-up grab
-  const staggered = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now + 5 * 60_000 });
+  const staggered = await runAutoRequestCycle({ sonarr: fakeSonarr, radarr: fakeRadarr, tmdb: fakeTmdb, qbit: idleQbit, getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk, nowMs: now + 5 * 60_000 });
   assert.equal(staggered.requested.length, 0);
   assert.match(staggered.skippedReason || '', /Stagger cooldown/);
 });
@@ -124,11 +125,11 @@ test('high-confidence movie pre-fetch enforces strict movie caps, respects manua
   const fakeSonarr = { isConfigured: () => false, getAllSeries: async () => [], requestSeries: async () => ({ success: false }), getSeriesById: async () => null, unmonitorAndDeleteSeasonFiles: async () => ({ success: false, deletedFiles: 0 }) };
 
   // Run 1: skips manual movie 5001, requests top movie 5002 (capped at 1/day)
-  const r1 = await runAutoRequestCycle({ radarr: fakeRadarr, sonarr: fakeSonarr, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now });
+  const r1 = await runAutoRequestCycle({ radarr: fakeRadarr, sonarr: fakeSonarr, qbit: idleQbit, getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk, nowMs: now });
   assert.deepEqual(r1.requested, ['movie:5002']);
 
   // Run 2 same day: blocked by maxMoviesPerDay = 1
-  const r2 = await runAutoRequestCycle({ radarr: fakeRadarr, sonarr: fakeSonarr, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now + 60_000 });
+  const r2 = await runAutoRequestCycle({ radarr: fakeRadarr, sonarr: fakeSonarr, qbit: idleQbit, getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk, nowMs: now + 60_000 });
   assert.equal(r2.requested.length, 0);
 
   // Pin movie 5002 -> cleanup must NOT evict it even under low disk space
@@ -147,7 +148,7 @@ test('high-confidence movie pre-fetch enforces strict movie caps, respects manua
     VALUES('nat-m-5002','lib','Movie','Top Auto Movie',5002,2024,'[]','',?,?)`).run(now, now);
   recordNativeWatchProgress('nathan', 'nat-m-5002', 0, 7200 * 10_000_000, true, undefined, 7200, now);
   const cleaned = await runAutoStorageCleanup(undefined, {
-    radarr: fakeRadarr, sonarr: fakeSonarr, getDiskSpace: healthyDisk, nowMs: now + 10 * 86_400_000,
+    radarr: fakeRadarr, sonarr: fakeSonarr, getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk, nowMs: now + 10 * 86_400_000,
   });
   assert.deepEqual(cleaned.evicted, ['movie:5002']);
   assert.deepEqual(deletedMovies, [5902]);
@@ -264,7 +265,7 @@ test('incomplete LVM-thin byte budget reserves headroom for user requests & fail
       getDownloadingTorrents: async () => [],
       getIncompleteVolumeUsage: async () => ({ ok: false, activeCount: 0, movingCount: 0, downloadedBytes: 0, committedBytes: 0 }),
     },
-    getDiskSpace: healthyDisk,
+    getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk,
     nowMs: now,
   });
   assert.deepEqual(unreachable.requested, []);
@@ -279,7 +280,7 @@ test('incomplete LVM-thin byte budget reserves headroom for user requests & fail
       getDownloadingTorrents: async () => [],
       getIncompleteVolumeUsage: async () => ({ ok: true, activeCount: 1, movingCount: 1, downloadedBytes: 72 * 1024 ** 3, committedBytes: 72 * 1024 ** 3 }),
     },
-    getDiskSpace: healthyDisk,
+    getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk,
     nowMs: now + 1000,
   });
   assert.deepEqual(tightIncomplete.requested, []);
@@ -294,7 +295,7 @@ test('incomplete LVM-thin byte budget reserves headroom for user requests & fail
       getDownloadingTorrents: async () => [],
       getIncompleteVolumeUsage: async () => ({ ok: true, activeCount: 1, movingCount: 0, downloadedBytes: 15 * 1024 ** 3, committedBytes: 40 * 1024 ** 3 }),
     },
-    getDiskSpace: healthyDisk,
+    getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk,
     nowMs: now + 2000,
   });
   assert.deepEqual(roomy.requested, ['movie:6101']);
@@ -364,7 +365,7 @@ test('auto-managed movies rotate oldest unpinned movie out when slots are full a
     radarr: fakeRadarr,
     sonarr: fakeSonarr,
     qbit: { isConfigured: () => false, getDownloadingTorrents: async () => [] },
-    getDiskSpace: healthyDisk,
+    getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk,
     nowMs: base,
   });
 
@@ -377,4 +378,33 @@ test('auto-managed movies rotate oldest unpinned movie out when slots are full a
   assert.equal(items.find(i => i.mediaKey === 'movie:7001')?.state, 'available');
   assert.equal(items.find(i => i.mediaKey === 'movie:7002')?.state, 'evicted');
   assert.equal(items.find(i => i.mediaKey === 'movie:7003')?.state, 'requested');
+});
+
+test('admission reserves the next movie, counts pinned bytes, and fails closed without incomplete disk telemetry', async () => {
+  const db = stateDatabase();
+  db.exec('DELETE FROM auto_managed_media; DELETE FROM recommendation_jobs');
+  const now = Date.now();
+  const movie = { id: 'tmdb-movie-99001', type: 'Movie', title: 'New pick', tmdbId: 99001, communityRating: 9, source: 'tmdb' };
+  db.prepare("INSERT INTO recommendation_jobs VALUES('guard','nathan','{}','done',NULL,0,1,?,?,?)")
+    .run(now, JSON.stringify({ sections: [{ id: 'recommended-for-you', items: [movie] }] }), now);
+  saveAutoRequestSettings({ enabled: true, tvBingeEnabled: false, moviePrefetchEnabled: true,
+    maxMoviesPerDay: 50, maxAutoManagedMovies: 50, movieStorageBudgetGb: 40,
+    maxIncompleteGb: 80, staggerMinutes: 0, dryRun: false });
+  let calls = 0;
+  const radarr = { isConfigured: () => true, getMovieByTmdb: async () => null,
+    requestMovie: async () => { calls++; return { success: true }; }, deleteMovie: async () => true };
+  const deps = { radarr, qbit: idleQbit, getDiskSpace: healthyDisk, nowMs: now };
+  const missing = await runAutoRequestCycle({ ...deps, getIncompleteDiskSpace: async () => null });
+  assert.match(missing.skippedReason || '', /headroom.*unavailable/);
+  const physicalFull = await runAutoRequestCycle({ ...deps, getIncompleteDiskSpace: async () => ({ freeBytes: 4 * GIB, totalBytes: 188 * GIB }) });
+  assert.equal(physicalFull.requested.length, 0);
+  saveAutoRequestSettings({ maxIncompleteGb: 1 });
+  const emptyButTooSmall = await runAutoRequestCycle({ ...deps, getIncompleteDiskSpace: incompleteDisk });
+  assert.equal(emptyButTooSmall.requested.length, 0, 'zero occupancy must not bypass the cap');
+  saveAutoRequestSettings({ maxIncompleteGb: 80 });
+  db.prepare(`INSERT INTO auto_managed_media VALUES('movie:pinned','movie',99002,NULL,NULL,NULL,'Pinned','nathan','',0,1,'available',?,?,0,0)`)
+    .run(35 * GIB, now);
+  const pinned = await runAutoRequestCycle({ ...deps, getIncompleteDiskSpace: incompleteDisk });
+  assert.equal(pinned.requested.length, 0, '35GB pinned + 10GB reservation exceeds 40GB');
+  assert.equal(calls, 0);
 });
