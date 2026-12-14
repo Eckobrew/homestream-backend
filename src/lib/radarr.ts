@@ -101,19 +101,16 @@ export class RadarrClient {
     }
   }
 
-  async getMovieByTmdb(tmdbId: number): Promise<RadarrMovie | null> {
-    if (!this.isConfigured()) return null;
-    try {
-      const res = await fetch(`${this.baseUrl}/api/v3/movie?tmdbId=${tmdbId}`, {
-        headers: this.getHeaders(),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!res.ok) return null;
-      const movies: RadarrMovie[] = await res.json();
-      return movies.length > 0 ? movies[0] : null;
-    } catch {
-      return null;
-    }
+  async getMovieByTmdbStrict(tmdbId:number):Promise<RadarrMovie|null> {
+    if(!this.isConfigured())throw new Error('Radarr is not configured');
+    const res=await fetch(`${this.baseUrl}/api/v3/movie?tmdbId=${tmdbId}`,{headers:this.getHeaders(),signal:AbortSignal.timeout(10000)});
+    if(!res.ok)throw new Error(`Radarr lookup failed (${res.status})`);
+    const movies=await res.json() as RadarrMovie[];
+    if(!Array.isArray(movies))throw new Error('Invalid Radarr movie response');
+    return movies.find(movie=>movie.tmdbId===tmdbId)||null;
+  }
+  async getMovieByTmdb(tmdbId:number):Promise<RadarrMovie|null> {
+    try{return await this.getMovieByTmdbStrict(tmdbId);}catch{return null;}
   }
 
   async lookupMovie(tmdbId: number): Promise<any | null> {
@@ -184,10 +181,11 @@ export class RadarrClient {
     }
   }
 
-  async requestMovie(tmdbId: number, qualityProfileId?: number): Promise<{ success: boolean; error?: string; movie?: RadarrMovie }> {
+  async requestMovie(tmdbId: number, qualityProfileId?: number, onlyNew = false): Promise<{ success: boolean; error?: string; movie?: RadarrMovie }> {
     if (!this.isConfigured()) return { success: false, error: 'Radarr is not configured' };
 
-    let movie = await this.getMovieByTmdb(tmdbId);
+    let movie = onlyNew ? await this.getMovieByTmdbStrict(tmdbId) : await this.getMovieByTmdb(tmdbId);
+    if(onlyNew && movie)return {success:false,error:'Movie already exists in Radarr; ownership remains manual'};
     if (!movie) {
       const lookup = await this.lookupMovie(tmdbId);
       if (!lookup) return { success: false, error: 'Movie not found on TMDB / Radarr' };

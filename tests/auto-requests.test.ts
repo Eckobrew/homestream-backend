@@ -10,6 +10,7 @@ import { ensureNativeMediaTables, recordNativeWatchProgress } from '@/lib/native
 import { saveUserRequest } from '@/lib/user-requests';
 import {
   findDownloadedNativeFile,
+  evictAutoManagedItem,
   listAutoManagedMedia,
   runAutoRequestCycle,
   runAutoStorageCleanup,
@@ -407,4 +408,31 @@ test('admission reserves the next movie, counts pinned bytes, and fails closed w
   const pinned = await runAutoRequestCycle({ ...deps, getIncompleteDiskSpace: incompleteDisk });
   assert.equal(pinned.requested.length, 0, '35GB pinned + 10GB reservation exceeds 40GB');
   assert.equal(calls, 0);
+});
+
+test('manual acquisition protects previously auto-managed content from eviction',async()=>{
+  saveUserRequest({id:'movie-99002',mediaType:'movie',mediaId:99002,title:'Now manual',status:'processing',requestedAt:new Date().toISOString()});
+  setAutoManagedPinned('movie:pinned',false);
+  let deletions=0;
+  const radarr={isConfigured:()=>true,getMovieByTmdb:async()=>null,requestMovie:async()=>({success:false}),deleteMovie:async()=>{deletions++;return true;}};
+  assert.equal(await evictAutoManagedItem('movie:pinned','test',{radarr}),false);
+  assert.equal(deletions,0);
+});
+
+test('auto-only Radarr requests reject existing entries and strict lookups distinguish failure from absence',async()=>{
+  const {RadarrClient}=await import('@/lib/radarr');
+  const client=new RadarrClient('http://radarr.test','test-key');
+  const original=globalThis.fetch;
+  let writes=0;
+  try{
+    globalThis.fetch=async(_input,options)=>{
+      if(options?.method && options.method!=='GET')writes++;
+      return Response.json([{id:1,tmdbId:1,title:'Other'},{id:42,tmdbId:42,title:'Pre-existing',monitored:false}]);
+    };
+    assert.equal((await client.getMovieByTmdbStrict(42))?.id,42);
+    const result=await client.requestMovie(42,1,true);
+    assert.equal(result.success,false);assert.equal(writes,0);
+    globalThis.fetch=async()=>new Response(null,{status:503});
+    await assert.rejects(()=>client.getMovieByTmdbStrict(42),/lookup failed/);
+  }finally{globalThis.fetch=original;}
 });
