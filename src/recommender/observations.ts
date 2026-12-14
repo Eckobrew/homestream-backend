@@ -74,3 +74,7 @@ export function claimTrainingLock():string|undefined {
 export function releaseTrainingLock(token:string):void {
   observationDatabase().prepare('DELETE FROM recommender_training_lock WHERE token=?').run(token);
 }
+
+export function ownsTrainingLock(token:string):boolean {
+  return Boolean(observationDatabase().prepare('SELECT 1 FROM recommender_training_lock WHERE id=1 AND token=? AND expires>?').get(token,Date.now()));
+}

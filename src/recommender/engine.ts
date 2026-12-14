@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { historicalSignals, historicalTitles } from './training-data';
 import { recordOnlineOutcome } from '@/lib/recommendation-online-ranker';
 import { randomUUID } from 'node:crypto';
-import { claimTrainingLock, releaseTrainingLock, enqueueObservation, exposure, observationDatabase, queueWarmStart } from './observations';
+import { claimTrainingLock, releaseTrainingLock, ownsTrainingLock, enqueueObservation, exposure, observationDatabase, queueWarmStart } from './observations';
 import type { MediaItem, MediaRowSection } from '@/types';
 import { readState } from '@/state/database';
 import { contentKey, historyProfileId, learningRevision, recommendationSignals, type RecommendationOrigin, type RecommendationSignals } from '@/lib/recommendation-signals';
@@ -498,12 +498,12 @@ export function processRecommenderTrainingJob():boolean {
     job=db.prepare("UPDATE recommender_training_jobs SET state='running',attempts=attempts+1 WHERE id=(SELECT id FROM recommender_training_jobs WHERE state='queued' AND attempts<3 ORDER BY created_at LIMIT 1) RETURNING id,profile_id,attempts").get() as typeof job;
     if(!job)return false;
     // Compute outside a write transaction. Model publication below uses CAS and a short savepoint.
-    warmStartProfileV2(job.profile_id,Date.now(),job.id);
+    warmStartProfileV2(job.profile_id,Date.now(),job.id,token);
     observeRecommendation('recommender-training','success',performance.now()-started);
     return true;
   } catch(error) {
     observeRecommendation('recommender-training','failed',performance.now()-started);
-    if(job)db.prepare("UPDATE recommender_training_jobs SET state=?,error=? WHERE id=?")
+    if(job && ownsTrainingLock(token))db.prepare("UPDATE recommender_training_jobs SET state=?,error=? WHERE id=?")
       .run(job.attempts>=3?'failed':'queued',String(error).slice(0,250),job.id);
     return false;
   } finally {releaseTrainingLock(token);}
@@ -537,7 +537,7 @@ export function scheduleProfileTraining():number {
  * Warm-start `v2-wide-deep-fm` (and its Two-Tower 384->32 projection head) from the profile's
  * real viewing history (imported Netflix titles + HomeStream watches) vs unwatched catalog negatives.
  */
-export function warmStartProfileV2(profileId: string, nowMs = Date.now(), jobId?:string): {
+export function warmStartProfileV2(profileId: string, nowMs = Date.now(), jobId?:string, trainingToken?:string): {
   profileId: string;
   harvestedCatalog: number;
   evidenceEnriched: number;
@@ -710,6 +710,7 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now(), jobId?
   let ckpt;
   db.exec('SAVEPOINT publish_training');
   try {
+  if(trainingToken && !ownsTrainingLock(trainingToken))throw new Error('Training lease expired; refusing stale publication');
   if(learningRevision(pid)!==revision)throw new Error('Profile changed during training; retry with current history');
   saveModelV2(priorModel);
   saveModelV2(model);

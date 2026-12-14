@@ -476,3 +476,19 @@ test('shared system boundary shadows related titles and automatic policy without
   systemRecommender.recordPolicyCandidate('history-b',related[0],1.5);
   assert.equal((db.prepare('SELECT COUNT(*) n FROM recommender_observations').get() as {n:number}).n,before,'automatic choices are not user feedback');
 });
+
+test('training leases recover and a former owner cannot release the new lease',async()=>{
+  const {claimTrainingLock,ownsTrainingLock,releaseTrainingLock}=await import('@/recommender/observations');
+  const first=claimTrainingLock()!;assert.ok(first);assert.equal(claimTrainingLock(),undefined);
+  stateDatabase().prepare('UPDATE recommender_training_lock SET expires=0').run();
+  const second=claimTrainingLock()!;assert.ok(second);assert.notEqual(first,second);
+  assert.equal(ownsTrainingLock(first),false);releaseTrainingLock(first);assert.equal(ownsTrainingLock(second),true);
+  releaseTrainingLock(second);
+});
+
+test('AUC compares within each opportunity instead of unrelated score scales',async()=>{
+  const {summarizeRankingObservations}=await import('@/recommender/registry');
+  const item=(feedId:string,label:number,prob:number,rank:number)=>({profile_id:'auc',row_id:'row',context_json:JSON.stringify({feedId}),created_at:Date.now(),label,baseline_prob:prob,v1_prob:0,v2_prob:prob,baseline_rank:rank,v2_rank:rank});
+  const metrics=summarizeRankingObservations([item('a',1,0.2,1),item('a',0,0.1,2),item('b',1,0.9,1),item('b',0,0.8,2)]);
+  assert.equal(metrics.baselineAuc,1);assert.equal(metrics.v2Auc,1);assert.equal(metrics.v1Auc,null);
+});

@@ -460,7 +460,7 @@ export function pruneEventLog(): void {
 export function computeAuc(samples: Array<{ label: number; prob: number }>): number | null {
   const pos = samples.filter(s => s.label === 1).map(s => s.prob);
   const neg = samples.filter(s => s.label === 0).map(s => s.prob);
-  if (pos.length < 2 || neg.length < 2) return null;
+  if (!pos.length || !neg.length) return null;
   let concordant = 0;
   for (const p of pos) {
     for (const n of neg) {
@@ -487,6 +487,7 @@ export function summarizeRankingObservations(rows: RankingObservation[]) {
     const group = groups.get(key) || []; group.push(row); groups.set(key,group);
   }
   const comparisons: Array<{ baseline:number; v2:number }> = [];
+  const rankedGroups:RankingObservation[][]=[];
   const ndcg = (group: RankingObservation[], field: 'baseline_rank'|'v2_rank') => {
     const count = Math.min(10,group.filter(r=>r.label===1).length);
     const ideal = Array.from({length:count},(_,i)=>1/Math.log2(i+2)).reduce((a,b)=>a+b,0);
@@ -497,8 +498,14 @@ export function summarizeRankingObservations(rows: RankingObservation[]) {
   for (const group of groups.values()) {
     if (!group.some(r=>r.label===1) || !group.some(r=>r.label===0)) continue;
     comparisons.push({baseline:ndcg(group,'baseline_rank'),v2:ndcg(group,'v2_rank')});
+    rankedGroups.push(group);
   }
   const mean = (values:number[])=>values.reduce((a,b)=>a+b,0)/Math.max(1,values.length);
+  const groupedAuc=(field:'baseline_prob'|'v1_prob'|'v2_prob')=>{
+    const scores=rankedGroups.filter(group=>field!=='v1_prob'||group.every(row=>row.v1_prob>0))
+      .map(group=>computeAuc(group.map(row=>({label:row.label,prob:row[field]})))).filter((n):n is number=>n!==null);
+    return scores.length?mean(scores):null;
+  };
   const differences = comparisons.map(c=>c.v2-c.baseline);
   // Deterministic paired bootstrap over whole opportunities, not individual correlated cards.
   let seed = 1979;
@@ -512,9 +519,9 @@ export function summarizeRankingObservations(rows: RankingObservation[]) {
   const days = new Set(rows.map(r=>new Date(r.created_at).toISOString().slice(0,10))).size;
   return {
     evaluatedCount: rows.length, positives, negatives, observedDays:days, opportunities:comparisons.length,
-    baselineAuc:computeAuc(rows.map(r=>({label:r.label,prob:r.baseline_prob}))),
-    v1Auc:computeAuc(rows.filter(r=>r.v1_prob>0).map(r=>({label:r.label,prob:r.v1_prob}))),
-    v2Auc:computeAuc(rows.map(r=>({label:r.label,prob:r.v2_prob}))),
+    baselineAuc:groupedAuc('baseline_prob'),
+    v1Auc:groupedAuc('v1_prob'),
+    v2Auc:groupedAuc('v2_prob'),
     baselineNdcg10:comparisons.length?mean(comparisons.map(c=>c.baseline)):null,
     v2Ndcg10:comparisons.length?mean(comparisons.map(c=>c.v2)):null,
     ndcgLift95:lower===null?null:{lower,upper:upper!},
