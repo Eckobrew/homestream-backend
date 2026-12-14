@@ -27,7 +27,7 @@ add('auth','GET',object({requiresAuth:boolean,isAuthenticated:boolean,isLocalOrT
 add('auto-requests','GET',object());
 add('auto-requests','POST',object(),{},object({action:text,settings:object(),mediaKey:text},['action']));
 add('recommender','GET',object(),{export:{type:'string',enum:['jsonl']},limit:natural});
-add('recommender','POST',object(),{},object({action:text,profileId:id,stage:{type:'string',enum:['shadow','blended','live']},blendWeight:{type:'number',minimum:0.05,maximum:1},checkpointId:text,note:text,limit:natural},['action']));
+add('recommender','POST',object(),{},object({action:text,profileId:id,stage:{type:'string',enum:['shadow','blended','live']},blendWeight:{type:'number',minimum:0.05,maximum:1},checkpointId:text,note:text,limit:integer},['action']));
 add('auth','POST',success,{},login,{public:true});
 add('config','GET',object(),{},undefined,{responseModel:'PublicConfig'});
 add('config','POST',object({success:boolean,config:object(),error:text}),{action:{type:'string',enum:['save','test-qbittorrent','test-radarr','test-sonarr','test-tmdb']}},object({...configFields,action:text}));
