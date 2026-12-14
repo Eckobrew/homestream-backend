@@ -83,7 +83,7 @@ export function selectRecommendationRows(
     const choices = pending.map(row => {
       const items = row.items.filter(item => !options.signals?.blocked.has(contentKey(item)) && !options.signals?.failed.has(contentKey(item)))
         .filter(item => (appearances.get(recommendationKey(item)) || 0) < 2).slice(0, 75);
-      const core = ['recommended-for-you', 'recommended-movies', 'recommended-tv-shows'].includes(row.id);
+      const core = ['recommended-for-you', 'recommended-movies', 'recommended-tv-shows','recommended-watch-again'].includes(row.id);
       const minimum = core ? 1 : row.purpose === 'genre' ? 5 : 3;
       if (items.length < minimum) return null;
       // A differently named row with effectively the same leading titles adds little discovery value.
@@ -111,7 +111,9 @@ export function selectRecommendationRows(
       return { row, items, score };
     }).filter(choice => choice !== null).sort((a, b) => b.score - a.score || a.row.id.localeCompare(b.row.id));
     const exploration = selected.length === 5 ? choices.find(choice => choice.row.id === 'recommended-explore') : undefined;
-    const best = exploration || choices[0];
+    // Kids rewatches are a utility row; select it before generic rows consume its repeat allowance.
+    const watchAgain=selected.length===1?choices.find(choice=>choice.row.id==='recommended-watch-again'):undefined;
+    const best = watchAgain || exploration || choices[0];
     if (!best) break;
     pending.splice(pending.indexOf(best.row), 1);
     selected.push({ ...best.row, items: best.items });

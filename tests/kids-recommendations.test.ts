@@ -1,3 +1,4 @@
+import { saveMediaEngineSettings } from '@/lib/media-settings';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -22,6 +23,7 @@ test.after(() => {
 
 test('kids profiles use upfront certification/genre discovery, allow rewatches with Watch Again, and omit adult rows', async () => {
   ensureNativeMediaTables();
+  saveMediaEngineSettings({mediaEngine:'native',libraries:[{id:'lib-kids',name:'Kids',type:'movie',enabled:true,paths:[dir],scanIntervalMinutes:60,preferNfo:false,autoDownloadArtwork:false}]});
   writeState('profiles', [
     { id: 'kid-pg', name: 'Leo', isKids: true, kidsRating: 'PG' },
     { id: 'adult-1', name: 'Nathan', isKids: false },
@@ -30,9 +32,10 @@ test('kids profiles use upfront certification/genre discovery, allow rewatches w
   const db = stateDatabase();
   const now = Date.now();
   for (let i = 1; i <= 4; i++) {
-    db.prepare(`INSERT OR REPLACE INTO native_media_items (id, library_id, type, title, tmdb_id, year, genres_json, overview, created_at, updated_at)
-      VALUES (?, 'lib-kids', 'Movie', ?, ?, 2023, ?, 'A cheerful family adventure for kids.', ?, ?)`)
+    db.prepare(`INSERT OR REPLACE INTO native_media_items (id, library_id, type, title, tmdb_id, year, rating, genres_json, overview, created_at, updated_at)
+      VALUES (?, 'lib-kids', 'Movie', ?, ?, 2023, 'PG', ?, 'A cheerful family adventure for kids.', ?, ?)`)
       .run(`nat-kid-${i}`, `Kids Favorite ${i}`, 9000 + i, JSON.stringify(['Animation', 'Family', 'Adventure']), now, now);
+    db.prepare('INSERT INTO native_media_files(id,item_id,file_path,updated_at) VALUES(?,?,?,?)').run(`file-${i}`,`nat-kid-${i}`,join(dir,`movie-${i}.mp4`),new Date().toISOString());
     recordNativeWatchProgress('kid-pg', `nat-kid-${i}`, 0, 5400 * 10_000_000, true, undefined, 5400, now - i * 1000);
   }
 
@@ -79,5 +82,5 @@ test('kids profiles use upfront certification/genre discovery, allow rewatches w
   assert.ok(!rowIds.some(id => id.includes('crime') || id.includes('horror') || id.includes('psychological') || id === 'recommended-similar-viewers'));
 
   const watchAgain = sections.find(s => s.id === 'recommended-watch-again')!;
-  assert.equal(watchAgain.items.length, 4, 'watched favorites remain available for kids rewatches');
+  assert.equal(watchAgain.items.length,4,'certified watched favorites remain available for kids rewatches');
 });

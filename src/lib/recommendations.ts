@@ -1,7 +1,8 @@
+import { catalogCertification, cachedCatalogCertification } from './parental-ratings';
 import { enrichCandidates } from './recommendation-enrichment';
 import { semanticShadowScores, semanticSupport } from './recommendation-semantic';
 import { rememberOnlineCandidates } from './recommendation-online-ranker';
-import { standaloneRecommender } from '@/recommender/engine';
+import { systemRecommender } from '@/recommender/system';
 import { TraktSuggestions } from './trakt';
 import { getServerConfig } from './config';
 import { fuseCandidates, type CandidateList } from './recommendation-fusion';
@@ -538,6 +539,12 @@ export class SmartRecommendationEngine {
     const sections = selectRecommendationRows(eligibleRows, preferredGenres, userId || '', { signals, support }).map(row => ({ ...row,
       items: row.items.map(item => ({ ...item, playbackAvailability: cachedPlaybackAvailability(item) })),
     }));
+    if(isKidsMode){
+      const unique=[...new Map(sections.flatMap(row=>row.items).filter(item=>item.tmdbId&&item.source!=='native').map(item=>[`${item.type}:${item.tmdbId}`,item])).values()].slice(0,96);
+      for(let offset=0;offset<unique.length;offset+=4)await Promise.all(unique.slice(offset,offset+4).map(item=>
+        cachedCatalogCertification(item.tmdbId!,item.type==='Movie'?'movie':'tv') ? Promise.resolve() :
+          catalogCertification(item.tmdbId!,item.type==='Movie'?'movie':'tv')));
+    }
     rememberCandidateSources(userId || 'default', sections, fusion.sources);
     rememberOnlineCandidates(userId || 'default', sections, {
       signals,
@@ -545,7 +552,7 @@ export class SmartRecommendationEngine {
       metadataSupport,
       semanticScores: semanticShadowScores(userId || 'default'),
     });
-    return standaloneRecommender.indexAndScoreFeed(userId || 'default', sections, {
+    return systemRecommender.scoreRows(userId || 'default', sections, {
       signals,
       fusionScores: fusion.scores,
       fusionSources: fusion.sources,

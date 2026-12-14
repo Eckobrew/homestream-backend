@@ -1,3 +1,5 @@
+import { systemRecommender } from '@/recommender/system';
+import { resolveProfileId } from '@/lib/profiles';
 import { withParentalControls } from '@/lib/parental-controls';
 import { HttpRequest, HttpResponse } from '@/http';
 import { TmdbClient } from '@/lib/tmdb';
@@ -10,6 +12,7 @@ const normalize = (text: string) =>
 async function handleGET(request: HttpRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const query = request.nextUrl.searchParams;
+  const profile=(await resolveProfileId(query.get('userId')||request.cookies.get('homeflix_profile_id')?.value))||'default';
   let type: 'movie' | 'tv' =
     /^(tv|Series|Episode)$/.test(query.get('type') || '') || id.startsWith('tmdb-tv-')
       ? 'tv'
@@ -37,7 +40,7 @@ async function handleGET(request: HttpRequest, { params }: { params: Promise<{ i
       tmdb = seed.tmdbId || tmdb;
     }
     if (!tmdb && !tmdbClient.isConfigured()) {
-      return HttpResponse.json({ success: true, source: 'native', recommendations: getNativeSimilarItems(sourceId) });
+      return HttpResponse.json({ success: true, source: 'native', recommendations: await systemRecommender.related(profile,getNativeSimilarItems(sourceId),seed) });
     }
   }
 
@@ -61,7 +64,7 @@ async function handleGET(request: HttpRequest, { params }: { params: Promise<{ i
     const available = getNativeTmdbIdMap();
     recommendations = recommendations.map(item => {
       const local = available.get(item.tmdbId || 0);
-      return local ? { ...item, id: local, nativeId: local, status: 'available' as const } : item;
+      return local && getNativeItemById(local)?.type===item.type ? { ...item, id: local, nativeId: local, source:'native' as const,status: 'available' as const } : item;
     });
   } else if (seed && sourceId.startsWith('nat-')) {
     source = 'native';
@@ -80,6 +83,7 @@ async function handleGET(request: HttpRequest, { params }: { params: Promise<{ i
     })
     .slice(0, 24);
 
+  recommendations=await systemRecommender.related(profile,recommendations,seed);
   return HttpResponse.json({ success: true, source, recommendations }, { headers: { 'Cache-Control': 'no-store' } });
 }
 

@@ -1,3 +1,4 @@
+import { providerJson,providerRetainUntil } from './provider-cache';
 import { stateDatabase } from '@/state/database';
 import { fetch } from '@/upstream';
 import { getServerConfig } from './config';
@@ -22,7 +23,7 @@ export const ratingAllowed = (rating: unknown, ceiling: KidsRating) => {
   return age !== null && age <= KIDS_LIMITS[ceiling];
 };
 
-const certificates = new Map<string, { rating: string | null; saved: number }>();
+const certificates = new Map<string, { rating: string | null; expires: number }>();
 const pending = new Map<string, Promise<string | null>>();
 
 function certificateDatabase() {
@@ -36,12 +37,14 @@ export function cachedCatalogCertification(id: number, type: 'movie' | 'tv'): st
     .get(`${type}:${id}`, Date.now()) as { rating: string | null } | undefined;
   return row?.rating ?? null;
 }
-function keep(key: string, rating: string | null) {
+function keep(key: string, rating: string | null,retainUntil=Infinity) {
+  const expires=Math.min(retainUntil,Date.now()+(rating?86400000:300000));
+  if(expires<=Date.now())return rating;
   certificateDatabase().prepare(`INSERT INTO parental_certifications VALUES(?,?,?)
     ON CONFLICT(content_key) DO UPDATE SET rating=excluded.rating, expires=excluded.expires`)
-    .run(key, rating, Date.now() + (rating ? 86400000 : 300000));
+    .run(key, rating, expires);
   certificates.delete(key);
-  certificates.set(key, { rating, saved: Date.now() });
+  certificates.set(key, { rating, expires });
   while (certificates.size > 1000) certificates.delete(certificates.keys().next().value!);
   return rating;
 }
@@ -50,7 +53,7 @@ function keep(key: string, rating: string | null) {
 export async function catalogCertification(id: number, type: 'movie' | 'tv'): Promise<string | null> {
   const key = `${type}:${id}`;
   const found = certificates.get(key);
-  if (found && Date.now() - found.saved < (found.rating ? 86400000 : 300000)) return found.rating;
+  if (found && found.expires>Date.now()) return found.rating;
   const persisted = cachedCatalogCertification(id, type);
   if (persisted) return persisted;
   if (pending.has(key)) return pending.get(key)!;
@@ -63,10 +66,11 @@ export async function catalogCertification(id: number, type: 'movie' | 'tv'): Pr
       const url = new URL(`https://api.themoviedb.org/3/${type}/${id}`);
       url.searchParams.set('api_key', apiKey);
       url.searchParams.set('append_to_response', append);
-      const response = await fetch(url.toString(), { signal: AbortSignal.timeout(5000) });
-      if (!response.ok) return keep(key, null);
-      const data = await response.json();
-      if (data.adult === true) return keep(key, null);
+      const data=await providerJson<any>({provider:'tmdb',credential:apiKey,resource:`certification:${type}:${id}`,ttlMs:86400000,timeoutMs:5500,priority:process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND==='1'?'background':'interactive',fetch:()=>fetch(url.toString(),{signal:AbortSignal.timeout(5000)})});
+      if(!data)return keep(key,null);
+      const retainUntil=providerRetainUntil(data);
+      const store=(rating:string|null)=>keep(key,rating,retainUntil);
+      if (data.adult === true) return store(null);
       const records = type === 'movie'
         ? data.release_dates?.results || data.releases?.results || []
         : data.content_ratings?.results || [];
@@ -78,9 +82,9 @@ export async function catalogCertification(id: number, type: 'movie' | 'tv'): Pr
         const ratings = values
           .map((value: { certification?: string; rating?: string }) => value.certification || value.rating || '')
           .filter((value: string) => ratingAge(value) !== null);
-        if (ratings.length) return keep(key, ratings.sort((a: string, b: string) => ratingAge(b)! - ratingAge(a)!)[0]);
+        if (ratings.length) return store(ratings.sort((a: string, b: string) => ratingAge(b)! - ratingAge(a)!)[0]);
       }
-      return keep(key, null);
+      return store(null);
     } catch {
       return keep(key, null);
     }
