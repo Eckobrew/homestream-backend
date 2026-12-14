@@ -87,6 +87,7 @@ async function handlePOST(request: HttpRequest) {
   }
 
   if (action === 'set-stage') {
+    if(body.stage && body.stage!=='shadow' && process.env.RECOMMENDER_ALLOW_PROMOTION!=='1')return json({error:'Learning-only mode: live promotion is disabled'},409);
     if (!body.stage || !['shadow', 'blended', 'live'].includes(body.stage)) {
       return json({ error: 'stage must be shadow, blended, or live' }, 400);
     }

@@ -21,9 +21,12 @@ export function observationDatabase() {
         watch_seconds REAL NOT NULL, created_at INTEGER NOT NULL, dedupe_key TEXT NOT NULL UNIQUE);
       CREATE TABLE IF NOT EXISTS recommender_observation_state (
         observation_id INTEGER PRIMARY KEY, processed_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS recommender_training_lock (id INTEGER PRIMARY KEY, token TEXT NOT NULL, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS recommender_profile_training_state (profile_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, fingerprint TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS recommender_training_jobs (
         id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, action TEXT NOT NULL, created_at INTEGER NOT NULL,
         state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT);
+      CREATE UNIQUE INDEX IF NOT EXISTS recommender_one_training_job ON recommender_training_jobs(profile_id,action) WHERE state IN ('queued','running');
     `);
     ready.add(db);
   }
@@ -58,6 +61,16 @@ export function queueWarmStart(profile: string): string {
     .get(profile) as { id: string } | undefined;
   if (existing) return existing.id;
   const id = randomUUID();
-  db.prepare("INSERT INTO recommender_training_jobs(id,profile_id,action,created_at) VALUES(?,?,'warm-start',?)").run(id, profile, Date.now());
-  return id;
+  db.prepare("INSERT OR IGNORE INTO recommender_training_jobs(id,profile_id,action,created_at) VALUES(?,?,'warm-start',?)").run(id, profile, Date.now());
+  return (db.prepare("SELECT id FROM recommender_training_jobs WHERE profile_id=? AND action='warm-start' AND state IN ('queued','running')").get(profile) as {id:string}).id;
+}
+
+export function claimTrainingLock():string|undefined {
+  const db=observationDatabase(),token=randomUUID(),now=Date.now();
+  const result=db.prepare(`INSERT INTO recommender_training_lock VALUES(1,?,?)
+    ON CONFLICT(id) DO UPDATE SET token=excluded.token,expires=excluded.expires WHERE expires<?`).run(token,now+600000,now);
+  return result.changes?token:undefined;
+}
+export function releaseTrainingLock(token:string):void {
+  observationDatabase().prepare('DELETE FROM recommender_training_lock WHERE token=?').run(token);
 }

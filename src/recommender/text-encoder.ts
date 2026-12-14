@@ -1,3 +1,4 @@
+import { historicalTitles } from './training-data';
 import { stateDatabase } from '@/state/database';
 import type { MediaItem } from '@/types';
 import { contentKey, type RecommendationSignals } from '@/lib/recommendation-signals';
@@ -58,7 +59,7 @@ export function encodeTextBuiltIn384(input: {
     const h1 = fnv1a(feat, 2166136261);
     const h2 = fnv1a(feat, 0x9e3779b9);
     const bucket = h1 % EMB_IN_DIM;
-    const sign = (h2 & 1) === 0 ? 1 : -1;
+    const sign = (h2 >>> 31) === 0 ? 1 : -1;
     vec[bucket] += sign * weight;
   };
 
@@ -129,7 +130,7 @@ export interface TextEncoderShadowComparison {
 }
 
 const ready = new WeakSet<ReturnType<typeof stateDatabase>>();
-export const BUILTIN_ENCODER_VERSION = 'builtin-hash-ngram-384-v1';
+export const BUILTIN_ENCODER_VERSION = 'builtin-hash-ngram-384-v2';
 
 export function ensureTextShadowTable() {
   const db = stateDatabase();
@@ -178,10 +179,11 @@ function pearson(xs: number[], ys: number[]): number | null {
   return num / Math.sqrt(dx * dy);
 }
 
-function toRanks(values: number[]): number[] {
-  const indexed = values.map((v, i) => ({ v, i })).sort((a, b) => b.v - a.v);
-  const ranks = new Array<number>(values.length);
-  for (let r = 0; r < indexed.length; r++) ranks[indexed[r].i] = r + 1;
+export function toRanks(values:number[]):number[] {
+  const indexed=values.map((v,i)=>({v,i})).sort((a,b)=>b.v-a.v);
+  const ranks=new Array<number>(values.length);
+  for(let start=0;start<indexed.length;){let end=start+1;while(end<indexed.length&&indexed[end].v===indexed[start].v)end++;
+    const average=(start+1+end)/2;for(let i=start;i<end;i++)ranks[indexed[i].i]=average;start=end;}
   return ranks;
 }
 
@@ -201,17 +203,17 @@ export function evaluateTextEncoderShadow(
   const miniLm = options.miniLmEmbeddings ?? loadLatestEmbeddings();
 
   const catalogRows = db.prepare(`
-    SELECT content_key, title, overview, genres_json, is_kids_safe
+    SELECT content_key, title, overview, genres_json, keywords_json, is_kids_safe
     FROM recommender_catalog
-    
-  `).all() as Array<{ content_key: string; title: string; overview: string; genres_json: string; is_kids_safe: number }>;
+    ORDER BY content_key
+  `).all() as Array<{ content_key: string; title: string; overview: string; genres_json: string; keywords_json:string; is_kids_safe: number }>;
 
   // Build on-the-fly built-in vectors ONLY in memory for titles that have text + MiniLM vectors
   const miniWatched: Array<{ key: string; vec: number[]; builtIn: number[]; weight: number }> = [];
-  const watchedKeys = new Set<string>();
+  const watchedKeys = new Set(signals.recentItems.map(contentKey));
   const catalogByKey = new Map(catalogRows.map(r => [r.content_key, r]));
 
-  for (const [idx, item] of signals.recentItems.slice(0, 120).entries()) {
+  for (const [idx, item] of historicalTitles(profileId,signals).reverse().map(h=>h.item).entries()) {
     const key = contentKey(item);
     if (options.isKids && !catalogAllowedForProfile(key, profileId)) continue;
     watchedKeys.add(key);
@@ -223,7 +225,7 @@ export function evaluateTextEncoderShadow(
       try { genres = JSON.parse(cat.genres_json) as string[]; } catch {}
     }
     const overview = (item.overview && item.overview.length >= 20 ? item.overview : cat?.overview) || '';
-    const bVec = encodeTextBuiltIn384({ title: item.title || cat?.title, overview, genres, keywords: item.keywords });
+    const bVec = encodeTextBuiltIn384({ title: item.title || cat?.title, overview, genres, keywords: item.keywords || (cat?.keywords_json ? JSON.parse(cat.keywords_json) : []) });
     miniWatched.push({ key, vec: mVec, builtIn: bVec, weight: Math.exp(-idx / 30) });
   }
 
@@ -235,7 +237,7 @@ export function evaluateTextEncoderShadow(
     if (!mVec) continue;
     let genres: string[] = [];
     try { genres = JSON.parse(row.genres_json || '[]') as string[]; } catch {}
-    const bVec = encodeTextBuiltIn384({ title: row.title, overview: row.overview, genres });
+    const bVec = encodeTextBuiltIn384({ title: row.title, overview: row.overview, genres,keywords:JSON.parse(row.keywords_json||'[]') });
     sharedCandidates.push({ key: row.content_key, mVec, bVec });
   }
 
@@ -292,7 +294,7 @@ export function evaluateTextEncoderShadow(
 
       const evalPool = [
         ...heldOut.map(h => ({ key: h.key, mVec: h.vec, bVec: h.builtIn })),
-        ...sharedCandidates.slice(0, 300),
+        ...([...sharedCandidates].sort((a,b)=>fnv1a(a.key)-fnv1a(b.key)).slice(0,300)),
       ];
       const mRank = evalPool
         .map(p => ({ key: p.key, s: scoreAgainst(p.mVec, mTrainClusters) }))

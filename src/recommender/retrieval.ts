@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { semanticText } from '@/lib/recommendation-semantic';
+import { SEMANTIC_ENCODER_VERSION } from '@/lib/semantic-model';
 import { cachedCatalogCertification, ratingAllowed, nativeCertification } from '@/lib/parental-ratings';
 import { isKids } from '@/lib/parental-store';
 import { readState } from '@/state/database';
@@ -44,6 +47,9 @@ export function ensureRetrievalTables() {
         updated_at INTEGER NOT NULL
       );
     `);
+    const columns=db.prepare('PRAGMA table_info(recommender_catalog)').all() as Array<{name:string}>;
+    if(!columns.some(c=>c.name==='keywords_json')) db.exec("ALTER TABLE recommender_catalog ADD COLUMN keywords_json TEXT NOT NULL DEFAULT '[]'");
+    if(!columns.some(c=>c.name==='embedding_hash')) db.exec('ALTER TABLE recommender_catalog ADD COLUMN embedding_hash TEXT');
     ready.add(db);
   }
   return db;
@@ -89,7 +95,7 @@ export function indexCatalogItems(items: MediaItem[], nowMs = Date.now()): numbe
     for (const item of items) {
       if (!item.tmdbId || !Number.isSafeInteger(item.tmdbId)) continue;
       const key = contentKey(item);
-      if (item.source === 'native') {
+      if (item.source === 'native' || item.id.startsWith('nat-')) {
         const rating = nativeCertification(item.id);
         if (rating) {
           cachedCatalogCertification(item.tmdbId, item.type === 'Series' ? 'tv' : 'movie');
@@ -105,7 +111,7 @@ export function indexCatalogItems(items: MediaItem[], nowMs = Date.now()): numbe
         item.title,
         item.year ?? null,
         JSON.stringify(item.genres || []),
-        (item.overview || '').slice(0, 2000),
+        (item.overview || '').slice(0, 4000),
         item.communityRating ?? null,
         item.durationMinutes ?? null,
         item.originalLanguage ?? null,
@@ -115,6 +121,11 @@ export function indexCatalogItems(items: MediaItem[], nowMs = Date.now()): numbe
         ratingAllowed(cachedCatalogCertification(item.tmdbId, item.type === 'Series' ? 'tv' : 'movie'), 'PG') ? 1 : 0,
         nowMs,
       );
+      const stored=db.prepare('SELECT overview,genres_json,keywords_json FROM recommender_catalog WHERE content_key=?').get(key) as {overview:string;genres_json:string;keywords_json:string};
+      const keywords=item.keywords?.length?item.keywords:JSON.parse(stored.keywords_json);
+      const text=semanticText({...item,overview:stored.overview,genres:JSON.parse(stored.genres_json),keywords});
+      db.prepare('UPDATE recommender_catalog SET keywords_json=?,embedding_hash=? WHERE content_key=?')
+        .run(JSON.stringify(keywords),text?createHash('sha256').update(text).digest('hex'):null,key);
       count++;
     }
     db.exec('RELEASE catalog_idx');
@@ -126,43 +137,18 @@ export function indexCatalogItems(items: MediaItem[], nowMs = Date.now()): numbe
 }
 
 export function loadLatestEmbeddings(keys?: string[]): Map<string, number[]> {
-  const db = ensureRetrievalTables();
-  const hasTable = Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_embeddings'").get(),
-  );
-  if (!hasTable) return new Map();
-
-  const out = new Map<string, number[]>();
-  const now = Date.now();
-  if (keys && keys.length > 0) {
-    for (let i = 0; i < keys.length; i += 200) {
-      const slice = keys.slice(i, i + 200);
-      const placeholders = slice.map(() => '?').join(',');
-      const rows = db.prepare(
-        `SELECT content_key, vector FROM recommendation_embeddings WHERE content_key IN (${placeholders}) AND expires > ? ORDER BY expires DESC`,
-      ).all(...slice, now) as Array<{ content_key: string; vector: string }>;
-      for (const r of rows) {
-        if (out.has(r.content_key)) continue;
-        try {
-          const vec = JSON.parse(r.vector) as number[];
-          if (Array.isArray(vec) && vec.length >= EMB_IN_DIM) out.set(r.content_key, vec);
-        } catch {}
-      }
-    }
-    return out;
+  const db=ensureRetrievalTables();
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_embeddings'").get()) return new Map();
+  const result=new Map<string,number[]>();
+  const chunks=keys?Array.from({length:Math.ceil(keys.length/200)},(_,i)=>keys.slice(i*200,i*200+200)):[undefined];
+  for(const chunk of chunks){
+    const rows=db.prepare(`SELECT e.content_key,e.vector FROM recommendation_embeddings e JOIN recommender_catalog c USING(content_key)
+      WHERE e.model=? AND e.expires>? AND c.embedding_hash=e.text_hash
+      ${chunk?`AND e.content_key IN (${chunk.map(()=>'?').join(',')})`:''} ORDER BY e.content_key LIMIT 10000`)
+      .all(SEMANTIC_ENCODER_VERSION,Date.now(),...(chunk||[])) as Array<{content_key:string;vector:string}>;
+    for(const row of rows){try{const vec=JSON.parse(row.vector);if(Array.isArray(vec)&&vec.length===EMB_IN_DIM&&vec.every(v=>typeof v==='number'&&Number.isFinite(v))) result.set(row.content_key,vec);}catch{/* corrupted vectors are ignored */}}
   }
-
-  const rows = db.prepare(
-    'SELECT content_key, vector FROM recommendation_embeddings WHERE expires > ? ORDER BY expires DESC LIMIT 8000',
-  ).all(now) as Array<{ content_key: string; vector: string }>;
-  for (const r of rows) {
-    if (out.has(r.content_key)) continue;
-    try {
-      const vec = JSON.parse(r.vector) as number[];
-      if (Array.isArray(vec) && vec.length >= EMB_IN_DIM) out.set(r.content_key, vec);
-    } catch {}
-  }
-  return out;
+  return result;
 }
 
 export function buildUserTasteVectors(
@@ -459,8 +445,8 @@ export function harvestCachedCatalogFromProviders(nowMs = Date.now()): {
     };
 
     const cachedRows = db.prepare(
-      "SELECT provider, value FROM provider_responses WHERE provider IN ('tmdb','trakt') LIMIT 2500",
-    ).all() as Array<{ provider: string; value: string }>;
+      "SELECT provider, value FROM provider_responses WHERE provider IN ('tmdb','trakt') AND expires>? ORDER BY key LIMIT 2500",
+    ).all(nowMs) as Array<{ provider: string; value: string }>;
 
     for (const row of cachedRows) {
       let parsed: unknown;
@@ -509,7 +495,7 @@ export function harvestCachedCatalogFromProviders(nowMs = Date.now()): {
   // 3. Record MDBList & Wikidata cached evidence presence as additional sources
   const hasEvidence = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_evidence'").get());
   if (hasEvidence) {
-    const evRows = db.prepare('SELECT content_key, source FROM recommendation_evidence').all() as Array<{ content_key: string; source: string }>;
+    const evRows = db.prepare('SELECT content_key, source FROM recommendation_evidence WHERE expires>?').all(nowMs) as Array<{ content_key: string; source: string }>;
     for (const r of evRows) recordSource(r.content_key, r.source);
   }
 

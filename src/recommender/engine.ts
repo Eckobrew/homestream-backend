@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
+import { historicalSignals, historicalTitles } from './training-data';
 import { recordOnlineOutcome } from '@/lib/recommendation-online-ranker';
 import { randomUUID } from 'node:crypto';
-import { enqueueObservation, exposure, observationDatabase, queueWarmStart } from './observations';
+import { claimTrainingLock, releaseTrainingLock, enqueueObservation, exposure, observationDatabase, queueWarmStart } from './observations';
 import type { MediaItem, MediaRowSection } from '@/types';
 import { readState } from '@/state/database';
-import { contentKey, recommendationSignals, type RecommendationOrigin, type RecommendationSignals } from '@/lib/recommendation-signals';
+import { contentKey, historyProfileId, learningRevision, recommendationSignals, type RecommendationOrigin, type RecommendationSignals } from '@/lib/recommendation-signals';
 import { evidenceBoost, evidenceFor } from '@/lib/recommendation-enrichment';
 import { candidateKey } from '@/lib/recommendation-fusion';
 import { cosine } from '@/lib/recommendation-semantic';
@@ -98,10 +100,9 @@ export function indexAndScoreFeedV2(
   const started = performance.now();
   try {
     const db = ensureRegistryTables();
-    const pid = (profileId || 'default').trim() || 'default';
+    const pid = historyProfileId(profileId);
     const now = Date.now();
     const kids = params.isKids ?? isKidsProfile(pid);
-    if (kids) rows = rows.map(row => ({ ...row, items: row.items.filter(item => catalogAllowedForProfile(contentKey(item), pid)) }));
 
     // 1. Index all seen items into persistent local catalog
     const allSeen: MediaItem[] = [];
@@ -117,6 +118,7 @@ export function indexAndScoreFeedV2(
     for (const item of params.watchedItems || []) addSeen(item);
     for (const item of params.libraryItems || []) addSeen(item);
     indexCatalogItems(allSeen, now);
+    if (kids) rows = rows.map(row => ({ ...row, items: row.items.filter(item => catalogAllowedForProfile(contentKey(item), pid)) }));
 
     // 2. Load v2 model + cached MiniLM embeddings + user taste clusters
     const { model } = loadProfileModelWithPrior(pid);
@@ -282,6 +284,7 @@ function applyV2UpdateWithMetrics(
     itemEmb?: number[] | null;
     userCentroid?: number[] | null;
     replayProfileId?: string;
+    opportunity?:string;
     embeddings?: Map<string, number[]>;
     evalInfo?: { baselineRank: number; v2Rank: number; baselineProb: number; v2Prob: number };
     nowMs?: number;
@@ -308,14 +311,15 @@ function applyV2UpdateWithMetrics(
     const oppSamples = sampleReplayBatch(options.replayProfileId, oppositeLabel, 3);
     for (const opp of oppSamples) {
       const oppFeat = featuresToArray(opp.features);
-      const oppEmb = options.embeddings?.get(opp.contentKey) || null;
+      const oppEmb = opp.itemEmb || options.embeddings?.get(opp.contentKey) || null;
       batch.push({
         features: oppFeat,
         label: oppositeLabel,
         weight: Math.min(0.4, opp.sampleWeight * 0.4),
         itemEmb: oppEmb,
-        userCentroid: options.userCentroid,
+        userCentroid: opp.userCentroid,
       });
+      if (!options.opportunity || options.opportunity!==opp.opportunity) continue;
       if (label === 1) {
         pairs.push({
           posFeatures: features,
@@ -372,11 +376,11 @@ export function observeRecommenderOutcomeV2(
   profileId: string, itemKey: string, origin: RecommendationOrigin | undefined,
   event: string, watchSeconds = 0, nowMs = Date.now(),
 ): void {
-  enqueueObservation((profileId || 'default').trim() || 'default', itemKey, origin, event, watchSeconds, nowMs);
+  enqueueObservation(historyProfileId(profileId), itemKey, origin, event, watchSeconds, nowMs);
 }
 
 /** Single transactional writer across processes. A crash leaves an observation available for retry. */
-export function processRecommenderObservations(limit = 25): number {
+function processObservationsUnlocked(limit = 25): number {
   const db = ensureRegistryTables();
   observationDatabase();
   let processed = 0;
@@ -422,9 +426,9 @@ export function processRecommenderObservations(limit = 25): number {
           const itemEmb = snap.item_embedding ? JSON.parse(snap.item_embedding) : null;
           const userCentroid = snap.user_embedding ? JSON.parse(snap.user_embedding) : null;
           const { priorModel, sharedId } = loadProfileModelWithPrior(row.profile_id);
-          addReplayExample(row.profile_id,row.content_key,row.row_id,1,weight,features,row.created_at);
+          addReplayExample(row.profile_id,row.content_key,row.row_id,1,weight,features,row.created_at,{itemEmb,userCentroid,opportunity:`${snap.feed_id}:${snap.row_id}`});
           applyV2UpdateWithMetrics(row.profile_id,priorModel.weights,featuresToArray(features),1,delta,{
-            itemEmb,userCentroid,replayProfileId:row.profile_id,nowMs:row.created_at,
+            itemEmb,userCentroid,replayProfileId:row.profile_id,opportunity:`${snap.feed_id}:${snap.row_id}`,nowMs:row.created_at,
           });
           applyV2UpdateWithMetrics(sharedId,createInitialWeights(sharedId,isKidsProfile(row.profile_id)),featuresToArray(features),1,delta*0.35,{
             itemEmb,userCentroid,lr:0.006,nowMs:row.created_at,
@@ -439,9 +443,14 @@ export function processRecommenderObservations(limit = 25): number {
   return processed;
 }
 
+export function processRecommenderObservations(limit=25):number {
+  const token=claimTrainingLock();if(!token)return 0;
+  try{return processObservationsUnlocked(limit);}finally{releaseTrainingLock(token);}
+}
+
 /** Unselected impressions are weak, uncertain negatives; they are not explicit dislikes. */
-export function processPendingNegativesV2(nowMs = Date.now(), limit = 25): number {
-  processRecommenderObservations(limit * 4);
+function processNegativesUnlocked(nowMs = Date.now(), limit = 25): number {
+  processObservationsUnlocked(limit * 4);
   const db = ensureRegistryTables();
   const ids = db.prepare(`SELECT id FROM recommender_events WHERE schema_version=? AND settled=0 AND created_at<=? ORDER BY id LIMIT ?`)
     .all(MODEL_SCHEMA_VERSION,nowMs-NEGATIVE_SETTLE_MS,limit) as Array<{id:number}>;
@@ -451,7 +460,8 @@ export function processPendingNegativesV2(nowMs = Date.now(), limit = 25): numbe
       const row = db.prepare('SELECT * FROM recommender_events WHERE id=? AND settled=0').get(id) as Record<string,any> | undefined;
       if (row) {
         const { model,priorModel,sharedId } = loadProfileModelWithPrior(row.profile_id);
-        const train = model.negatives < Math.max(8,model.positives * MAX_NEG_PER_POS_RATIO);
+        const sustained=Number((db.prepare('SELECT COUNT(*) n FROM recommender_events WHERE schema_version=? AND profile_id=? AND evaluated=1 AND label=1').get(MODEL_SCHEMA_VERSION,row.profile_id) as {n:number}).n);
+        const train = model.negatives < Math.max(8,sustained * MAX_NEG_PER_POS_RATIO);
         const snap = exposure(row.profile_id,row.content_key,{ id:row.recommendation_id,rowId:row.row_id });
         db.prepare('UPDATE recommender_events SET label=0,sample_weight=?,settled=1,evaluated=1,updated_at=? WHERE id=?')
           .run(train ? 0.05 : 0,nowMs,id);
@@ -459,9 +469,9 @@ export function processPendingNegativesV2(nowMs = Date.now(), limit = 25): numbe
           const features = JSON.parse(row.features_json) as number[];
           const itemEmb = snap.item_embedding ? JSON.parse(snap.item_embedding) : null;
           const userCentroid = snap.user_embedding ? JSON.parse(snap.user_embedding) : null;
-          addReplayExample(row.profile_id,row.content_key,row.row_id,0,0.05,features,nowMs);
+          addReplayExample(row.profile_id,row.content_key,row.row_id,0,0.05,features,nowMs,{itemEmb,userCentroid,opportunity:`${snap.feed_id}:${snap.row_id}`});
           applyV2UpdateWithMetrics(row.profile_id,priorModel.weights,featuresToArray(features),0,0.05,{
-            itemEmb,userCentroid,replayProfileId:row.profile_id,nowMs,
+            itemEmb,userCentroid,replayProfileId:row.profile_id,opportunity:`${snap.feed_id}:${snap.row_id}`,nowMs,
           });
           applyV2UpdateWithMetrics(sharedId,createInitialWeights(sharedId,isKidsProfile(row.profile_id)),featuresToArray(features),0,0.02,{itemEmb,userCentroid,lr:0.005,nowMs});
         }
@@ -473,26 +483,61 @@ export function processPendingNegativesV2(nowMs = Date.now(), limit = 25): numbe
   return ids.length;
 }
 
-export function processRecommenderTrainingJob(): boolean {
-  const db = observationDatabase();
-  // Warm-start is bounded and synchronous in the worker; an immediate transaction prevents competing writers.
-  db.exec('BEGIN IMMEDIATE');
+export function processPendingNegativesV2(nowMs=Date.now(),limit=25):number {
+  const token=claimTrainingLock();if(!token)return 0;
+  try{return processNegativesUnlocked(nowMs,limit);}finally{releaseTrainingLock(token);}
+}
+
+export function processRecommenderTrainingJob():boolean {
+  const token=claimTrainingLock();if(!token)return false;
+  const db=observationDatabase();
+  const started=performance.now();
+  let job:{id:string;profile_id:string;attempts:number}|undefined;
   try {
-    const job = db.prepare("SELECT * FROM recommender_training_jobs WHERE state='queued' ORDER BY created_at LIMIT 1").get() as {id:string;profile_id:string}|undefined;
-    if (!job) { db.exec('COMMIT'); return false; }
-    db.prepare("UPDATE recommender_training_jobs SET state='running',attempts=attempts+1 WHERE id=?").run(job.id);
-    const result = warmStartProfileV2(job.profile_id);
-    db.prepare("UPDATE recommender_training_jobs SET state='done',result=? WHERE id=?").run(JSON.stringify(result),job.id);
-    db.exec('COMMIT');
+    db.prepare("UPDATE recommender_training_jobs SET state='queued' WHERE state='running'").run();
+    job=db.prepare("UPDATE recommender_training_jobs SET state='running',attempts=attempts+1 WHERE id=(SELECT id FROM recommender_training_jobs WHERE state='queued' AND attempts<3 ORDER BY created_at LIMIT 1) RETURNING id,profile_id,attempts").get() as typeof job;
+    if(!job)return false;
+    // Compute outside a write transaction. Model publication below uses CAS and a short savepoint.
+    warmStartProfileV2(job.profile_id,Date.now(),job.id);
+    observeRecommendation('recommender-training','success',performance.now()-started);
     return true;
-  } catch(error) { db.exec('ROLLBACK'); throw error; }
+  } catch(error) {
+    observeRecommendation('recommender-training','failed',performance.now()-started);
+    if(job)db.prepare("UPDATE recommender_training_jobs SET state=?,error=? WHERE id=?")
+      .run(job.attempts>=3?'failed':'queued',String(error).slice(0,250),job.id);
+    return false;
+  } finally {releaseTrainingLock(token);}
+}
+
+function historyFingerprint(profile:string):string {
+  const history=historicalTitles(profile,recommendationSignals(profile));
+  return createHash('sha256').update(JSON.stringify(history.map(h=>contentKey(h.item)).sort())).digest('hex');
+}
+/** All configured accounts/profiles participate; no hard-coded names or default-profile preference. */
+export function scheduleProfileTraining():number {
+  const db=observationDatabase();
+  const profiles=readState<Array<{id:string;historyUserId?:string}>>('profiles',[]);
+  let queued=0;
+  for(const profile of profiles){
+    const pid=historyProfileId(profile.id);
+    const signals=recommendationSignals(pid);
+    if(historicalTitles(pid,signals).length<2)continue; // Cold profiles inherit their adult/kids prior.
+    const fingerprint=historyFingerprint(pid);
+    const existing=db.prepare('SELECT fingerprint,schema_version FROM recommender_profile_training_state WHERE profile_id=?').get(pid) as {fingerprint:string;schema_version:number}|undefined;
+    if(existing?.fingerprint===fingerprint&&existing.schema_version===MODEL_SCHEMA_VERSION)continue;
+    const priorRun=db.prepare('SELECT warm_started_at FROM recommender_models_v2 WHERE profile_id=? AND schema_version=?').get(pid,MODEL_SCHEMA_VERSION) as {warm_started_at:number}|undefined;
+    if(priorRun && Date.now()-priorRun.warm_started_at<7*86400000)continue;
+    if(db.prepare("SELECT 1 FROM recommender_training_jobs WHERE profile_id=? AND state='failed'").get(pid))continue;
+    queueWarmStart(pid);queued++;
+  }
+  return queued;
 }
 
 /**
  * Warm-start `v2-wide-deep-fm` (and its Two-Tower 384->32 projection head) from the profile's
  * real viewing history (imported Netflix titles + HomeStream watches) vs unwatched catalog negatives.
  */
-export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
+export function warmStartProfileV2(profileId: string, nowMs = Date.now(), jobId?:string): {
   profileId: string;
   harvestedCatalog: number;
   evidenceEnriched: number;
@@ -506,24 +551,26 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
 } {
   const db = ensureRegistryTables();
   ensureRetrievalTables();
-  const pid = (profileId || 'default').trim() || 'default';
+  const pid = historyProfileId(profileId);
   const kids = isKidsProfile(pid);
+  const revision=learningRevision(pid);
 
   // Harvest all cached TMDB, Trakt, MDBList, Wikidata, and local library titles already in SQLite (zero API calls)
-  const { harvested: harvestedCatalog, providerSources } = harvestCachedCatalogFromProviders(nowMs);
+  const { harvested: harvestedCatalog } = harvestCachedCatalogFromProviders(nowMs);
 
   const signals = recommendationSignals(pid);
-  const watched = signals.recentItems.filter(i => i.tmdbId && (!kids || catalogAllowedForProfile(contentKey(i), pid))).slice(0, 350);
+  const history = historicalTitles(pid,signals).filter(h=>!kids || catalogAllowedForProfile(contentKey(h.item),pid));
+  const watched = history.map(h=>h.item);
 
   if (watched.length) indexCatalogItems(watched, nowMs);
 
-  const watchedKeys = new Set(watched.map(contentKey));
+  const watchedKeys = new Set(signals.recentItems.map(contentKey));
   const negRows = db.prepare(`
     SELECT content_key, tmdb_id, media_type, title, year, genres_json, overview, community_rating, runtime_minutes, original_language, is_local
     FROM recommender_catalog
     
-    ORDER BY RANDOM()
-    LIMIT 600
+    ORDER BY content_key
+    LIMIT 8000
   `).all() as Array<Record<string, unknown>>;
 
   const negItems: MediaItem[] = [];
@@ -552,13 +599,14 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
   }
 
   const embeddings = loadLatestEmbeddings();
-  const { centroid: userCentroid, clusters } = buildUserTasteVectors(signals, embeddings);
-  const maxGenreWeight = Math.max(1e-6, ...signals.genreWeights.values());
+
 
   let evidenceEnriched = 0;
   let embeddingsMatched = 0;
 
-  const makeExample = (item: MediaItem, idx: number, isPos: boolean) => {
+  const makeExample = (item: MediaItem, past: RecommendationSignals) => {
+    const {centroid,clusters}=buildUserTasteVectors(past,embeddings);
+    const maxGenreWeight=Math.max(1e-6,...past.genreWeights.values());
     const key = contentKey(item);
     const emb = embeddings.get(key) || null;
     if (emb) embeddingsMatched++;
@@ -575,30 +623,36 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
     }
     const evList = evidenceFor(key);
     if (evList.length > 0) evidenceEnriched++;
-    const metaSupport = evList.length > 0 ? evidenceBoost(evList, item, signals) : 0;
-    const sources = providerSources.get(key);
-    const srcCount = sources ? sources.size : (isPos ? 2 : 1);
-    const fusionProxy = Math.min(1, (srcCount / 3) * 0.6 + (isPos ? 0.4 : 0.15));
+    const metaSupport = evList.length > 0 ? evidenceBoost(evList, item, past) : 0;
+    // Historical recommendation ranks/provider agreement were not recorded. Do not fabricate them.
+    const srcCount=0;
+    const fusionProxy=0;
 
     const fObj = extractFeatures24(item, {
-      signals,
+      signals:past,
       fusionScore: fusionProxy,
       maxFusionScore: 1,
       sourceCount: srcCount,
       metadataSupport: metaSupport,
       semanticMax: semMax,
       semanticMean: semMean,
-      rowPosition: (idx % 20) + 1,
+      rowPosition: 0,
       maxGenreWeight,
       nowMs,
       evidence: evList,
       isKids: kids,
     });
-    return { key, features: featuresToArray(fObj), emb };
+    const features=featuresToArray(fObj);
+    // Historical device/time/position were not observed. Do not invent them from training time.
+    features[13]=0;features[14]=0;features[15]=0;features[16]=0;
+    return { key,features,emb,centroid };
   };
 
-  const posExamples = watched.map((item, i) => makeExample(item, i, true));
-  const negExamples = negItems.slice(0, Math.max(20, posExamples.length)).map((item, i) => makeExample(item, i, false));
+  const posExamples = history.map((h)=>makeExample(h.item,historicalSignals(signals,history.filter(older=>older.at<h.at).map(older=>older.item))));
+  const unlabeled = negItems.slice(0, Math.max(20,posExamples.length));
+  // Pair each unknown candidate with precisely the same historical context as its positive.
+  const negExamples = history.map((h,i)=>unlabeled.length?makeExample(unlabeled[i%unlabeled.length],historicalSignals(signals,history.filter(older=>older.at<h.at).map(older=>older.item))):null)
+    .filter((e):e is NonNullable<typeof e>=>e!==null);
 
   const { model, priorModel, sharedId } = loadProfileModelWithPrior(pid);
   const staticPrior = createInitialWeights(sharedId, kids);
@@ -620,16 +674,16 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
 
         for (let j = 0; j < posSlice.length; j++) {
           const p = posSlice[j];
-          const n = negExamples[(i + j + ep * 7) % negExamples.length];
-          batch.push({ features: p.features, label: 1, weight: 0.65, itemEmb: p.emb, userCentroid });
-          batch.push({ features: n.features, label: 0, weight: 0.45, itemEmb: n.emb, userCentroid });
+          const n = negExamples[(i+j)%negExamples.length];
+          batch.push({ features: p.features, label: 1, weight: 0.4, itemEmb: p.emb, userCentroid:p.centroid });
+          // Unknown titles are NOT dislikes; only weak pairwise preference is used.
           pairs.push({
             posFeatures: p.features,
             negFeatures: n.features,
-            weight: 0.85,
+            weight: 0.1,
             posEmb: p.emb,
             negEmb: n.emb,
-            userCentroid,
+            userCentroid:p.centroid,
           });
         }
 
@@ -641,25 +695,34 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
     }
 
     // Seed replay buffer with a bounded sample of warm-start examples
-    for (const p of posExamples.slice(0, 80)) addReplayExample(pid, p.key, 'warm-start', 1, 0.6, Array.from(p.features), nowMs);
-    for (const n of negExamples.slice(0, 80)) addReplayExample(pid, n.key, 'warm-start', 0, 0.4, Array.from(n.features), nowMs);
+    for (const p of posExamples.slice(0, 80)) addReplayExample(pid,p.key,'warm-start',1,0.4,Array.from(p.features),nowMs,{itemEmb:p.emb,userCentroid:p.centroid});
+
   }
 
   model.warmStartedAt = nowMs;
   model.updatedAt = nowMs;
   priorModel.updatedAt = nowMs;
-  saveModelV2(priorModel);
-  saveModelV2(model);
-
   // Run an immediate standalone retrieval + built-in text encoder shadow comparison vs MiniLM
   const retrieval = retrieveTopKLocal(signals, model.weights, { limit: 50, isKids: kids, profileId: pid, embeddings });
   recordRetrievalShadow(pid, new Set<string>(), retrieval, nowMs);
   const textShadow = evaluateTextEncoderShadow(pid, signals, { isKids: kids, miniLmEmbeddings: embeddings, nowMs });
 
-  const ckpt = createCheckpoint(
+  let ckpt;
+  db.exec('SAVEPOINT publish_training');
+  try {
+  if(learningRevision(pid)!==revision)throw new Error('Profile changed during training; retry with current history');
+  saveModelV2(priorModel);
+  saveModelV2(model);
+  ckpt = createCheckpoint(
     pid,
-    `Warm-start (${posExamples.length} watched, ${negExamples.length} cached neg, ${evidenceEnriched} MDBList/Wikidata, ${embeddingsMatched} MiniLM)`,
+    `Warm-start (${posExamples.length} watched, ${negExamples.length} unlabelled comparisons, ${evidenceEnriched} MDBList/Wikidata, ${embeddingsMatched} MiniLM)`,
   );
+  observationDatabase().prepare(`INSERT INTO recommender_profile_training_state VALUES(?,?,?) ON CONFLICT(profile_id)
+    DO UPDATE SET schema_version=excluded.schema_version,fingerprint=excluded.fingerprint`).run(pid,MODEL_SCHEMA_VERSION,historyFingerprint(pid));
+  if(jobId)db.prepare("UPDATE recommender_training_jobs SET state='done',result=?,error=NULL WHERE id=?")
+    .run(JSON.stringify({checkpointId:ckpt.checkpointId,updates:model.updates}),jobId);
+  db.exec('RELEASE publish_training');
+  }catch(error){db.exec('ROLLBACK TO publish_training; RELEASE publish_training');throw error;}
   return {
     profileId: pid,
     harvestedCatalog,
@@ -680,7 +743,7 @@ export function previewStandaloneRetrieval(profileId: string, limit = 15): {
   embeddedCount: number;
   candidates: RetrievedCandidate[];
 } {
-  const pid = (profileId || 'default').trim() || 'default';
+  const pid = historyProfileId(profileId);
   const kids = isKidsProfile(pid);
   const signals = recommendationSignals(pid);
   const { model } = loadProfileModelWithPrior(pid);
@@ -708,8 +771,8 @@ export function standaloneRecommenderStatus(
     .all(HOUSEHOLD_PRIOR_ID, KIDS_PRIOR_ID) as Array<Record<string, unknown>>;
 
   const eventCounts = db.prepare(
-    'SELECT COUNT(*) total, SUM(CASE WHEN settled=0 AND label=-1 THEN 1 ELSE 0 END) pending, SUM(CASE WHEN label IN (0,1) THEN 1 ELSE 0 END) labeled FROM recommender_events',
-  ).get() as { total?: number; pending?: number; labeled?: number };
+    'SELECT COUNT(*) total, SUM(CASE WHEN settled=0 THEN 1 ELSE 0 END) pending, SUM(CASE WHEN label IN (0,1) THEN 1 ELSE 0 END) labeled FROM recommender_events WHERE schema_version=?',
+  ).get(MODEL_SCHEMA_VERSION) as { total?: number; pending?: number; labeled?: number };
 
   const catalogCount = Number((db.prepare('SELECT COUNT(*) n FROM recommender_catalog').get() as { n: number }).n || 0);
   const replayCount = Number((db.prepare('SELECT COUNT(*) n FROM recommender_replay').get() as { n: number }).n || 0);
@@ -761,6 +824,7 @@ export function standaloneRecommenderStatus(
   }));
 
   return {
+    trainingOnly:process.env.RECOMMENDER_ALLOW_PROMOTION!=='1',
     architecture: MODEL_ARCH_V2,
     schemaVersion: MODEL_SCHEMA_VERSION,
     paramCount: TOTAL_V2_PARAMS,
@@ -773,6 +837,8 @@ export function standaloneRecommenderStatus(
       totalEvents: Number(eventCounts.total || 0),
       labeledEvents: Number(eventCounts.labeled || 0),
       pendingSettlement: Number(eventCounts.pending || 0),
+      observations:Number((observationDatabase().prepare('SELECT COUNT(*) n FROM recommender_observations').get() as {n:number}).n),
+      trainingJobs:observationDatabase().prepare('SELECT id,profile_id,state,attempts,error,created_at FROM recommender_training_jobs ORDER BY created_at DESC LIMIT 30').all(),
     },
     models,
     retrievals,
@@ -787,6 +853,7 @@ export const standaloneRecommender = {
   processObservations: processRecommenderObservations,
   processTrainingJob: processRecommenderTrainingJob,
   queueWarmStart,
+  scheduleProfileTraining,
   processPendingNegatives: processPendingNegativesV2,
   warmStartProfile: warmStartProfileV2,
   previewRetrieval: previewStandaloneRetrieval,

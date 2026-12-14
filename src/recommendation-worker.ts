@@ -11,6 +11,7 @@ import { HttpRequest } from './http';
 import { pruneProviderCache } from './lib/provider-cache';
 import { closeStateDatabases } from './state/database';
 process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND = '1';
+let lastTrainingSchedule=0;
 let lastHeartbeat=0;
 let lastCleanup = 0;
 let lastAutoRequest = 0;
@@ -24,6 +25,7 @@ while (!stopping) {
       await runAutoRequestCycle().catch(() => {});
     }
     if(Date.now()-lastHeartbeat>15000){workerHeartbeat();lastHeartbeat=Date.now();}
+    if(Date.now()-lastTrainingSchedule>10*60000){standaloneRecommender.scheduleProfileTraining();lastTrainingSchedule=Date.now();}
     const job = claimFeedBuild();
     if (!job) {
       standaloneRecommender.processObservations(25);

@@ -26,6 +26,7 @@ const {
   trainStepV2,
   unflattenWeights,
 } = await import('@/recommender/model-v2');
+const { SEMANTIC_ENCODER_VERSION } = await import('@/lib/semantic-model');
 const { EMB_IN_DIM, NUM_FEATURES_24 } = await import('@/recommender/types');
 const { indexCatalogItems } = await import('@/recommender/retrieval');
 const { encodeTextBuiltIn384 } = await import('@/recommender/text-encoder');
@@ -146,7 +147,7 @@ test('standalone recommender runs shadow tournament, warm-start, Two-Tower retri
   const future = Date.now() + 7 * 86_400_000;
   const seedEmb = (key: string, peak: number) => {
     db.prepare('INSERT OR REPLACE INTO recommendation_embeddings VALUES(?,?,?,?,?)')
-      .run(key, 'minilm:test', 'h', JSON.stringify(unitVec(EMB_IN_DIM, peak)), future);
+      .run(key, SEMANTIC_ENCODER_VERSION, 'h', JSON.stringify(unitVec(EMB_IN_DIM, peak)), future);
   };
   seedEmb('Movie:101', 10);
   seedEmb('Movie:102', 10);
@@ -187,6 +188,8 @@ test('standalone recommender runs shadow tournament, warm-start, Two-Tower retri
 
   // Index all 6 into local standalone catalog
   indexCatalogItems([watched1, watched2, candGood1, candGood2, candBad1, candBad2]);
+
+  db.exec("UPDATE recommendation_embeddings SET text_hash=(SELECT embedding_hash FROM recommender_catalog c WHERE c.content_key=recommendation_embeddings.content_key)");
 
   // Score a feed in shadow mode (candGood2 is local-only, not in external row -> should show up as a novel discovery!)
   const signals = recommendationSignals('nathan');
@@ -276,8 +279,8 @@ test('standalone recommender runs shadow tournament, warm-start, Two-Tower retri
       headers: { cookie: `homeflix_session=${adminTok}` },
       payload: { action: 'set-stage', stage: 'blended', blendWeight: 0.25 },
     });
-    assert.equal(stageRes.statusCode, 200);
-    assert.equal(stageRes.json().stageConfig.stage, 'blended');
+    assert.equal(stageRes.statusCode,409);
+    assert.match(stageRes.json().error,/Learning-only/);
 
     // Reset back to shadow
     await app.inject({
@@ -393,4 +396,83 @@ test('NDCG groups exposed candidates and uncertainty gates promotion; baseline i
   for (const line of standaloneRecommender.exportDatasetJsonl(20).split('\n').filter(Boolean)) {
     const event=JSON.parse(line); assert.equal(event.kind,'observation'); assert.ok(event.model_version); assert.ok(event.feed_id);
   }
+});
+
+test('historical taste excludes target and future watches; provider dropout preserves local features', async () => {
+  const { historicalSignals }=await import('@/recommender/training-data');
+  const { extractFeatures24 }=await import('@/recommender/features');
+  const { withoutProviderFeatures,PROVIDER_FEATURE_INDICES }=await import('@/recommender/model-v2');
+  const base=recommendationSignals('session-test');
+  const target={id:'tmdb-movie-771',tmdbId:771,title:'Future-only taste',type:'Movie' as const,genres:['Horror'],overview:'',posterUrl:'',backdropUrl:'',source:'tmdb' as const,status:'not_requested' as const};
+  base.recentItems=[target];base.genreWeights.set('horror',100);
+  const past=historicalSignals(base,[]);
+  const features=extractFeatures24(target,{signals:past,fusionScore:0,maxFusionScore:1,sourceCount:0,metadataSupport:0,semanticMax:0,semanticMean:0,rowPosition:0,maxGenreWeight:1});
+  assert.equal(features.genre,0);assert.equal(features.rewatchAffinity,0);
+  const original=new Float32Array(24).fill(0.75);
+  const masked=withoutProviderFeatures(original);
+  for(const index of PROVIDER_FEATURE_INDICES)assert.equal(masked[index],0);
+  assert.equal(masked[9],0.75);assert.equal(masked[1],0.75);assert.equal(original[0],0.75);
+});
+
+test('automatic training schedules all accounts/profiles once and keeps adult/kids priors isolated', async () => {
+  const { loadProfileModelWithPrior }=await import('@/recommender/registry');
+  writeState('profiles',[
+    {id:'account-a-profile',historyUserId:'history-a',name:'A',isKids:false},
+    {id:'account-b-profile',historyUserId:'history-b',name:'B',isKids:false},
+    {id:'child-profile',historyUserId:'child-history',name:'Child',isKids:true,kidsRating:'PG'},
+    {id:'cold-profile',name:'Cold',isKids:false},
+  ]);
+  for(const profile of ['history-a','history-b','child-history'])for(const id of [8891,8892])for(let tick=0;tick<2;tick++){
+    recordRecommendationEvent(profile,{id:`tmdb-movie-${id}`,tmdbId:id,type:'Movie',title:'History',genres:['Family'],overview:'',posterUrl:'',backdropUrl:'',source:'tmdb',status:'not_requested'},'watch',viewingContext(),'','',60);
+  }
+  standaloneRecommender.scheduleProfileTraining();
+  standaloneRecommender.scheduleProfileTraining();
+  const jobs=stateDatabase().prepare("SELECT profile_id,COUNT(*) n FROM recommender_training_jobs WHERE state='queued' GROUP BY profile_id").all() as Array<{profile_id:string;n:number}>;
+  for(const profile of ['history-a','history-b','child-history'])assert.equal(jobs.find(j=>j.profile_id===profile)?.n,1);
+  assert.equal(jobs.some(j=>j.profile_id==='cold-profile'),false);
+  assert.notEqual(loadProfileModelWithPrior('history-a').sharedId,loadProfileModelWithPrior('child-history').sharedId);
+  assert.equal(standaloneRecommender.status().trainingOnly,true);
+  assert.equal(standaloneRecommender.processTrainingJob(),true);
+});
+
+test('embedding loader rejects incompatible models, changed text and malformed vectors', async () => {
+  const {loadLatestEmbeddings}=await import('@/recommender/retrieval');
+  const item={id:'tmdb-movie-99921',tmdbId:99921,type:'Movie' as const,title:'Fingerprint',genres:['Drama'],overview:'A long enough description of a detective searching for answers.',posterUrl:'',backdropUrl:'',source:'tmdb' as const,status:'not_requested' as const};
+  indexCatalogItems([item]);
+  const db=stateDatabase();
+  const hash=(db.prepare('SELECT embedding_hash FROM recommender_catalog WHERE content_key=?').get('Movie:99921') as {embedding_hash:string}).embedding_hash;
+  const insert=(model:string,vector:number[])=>db.prepare('INSERT OR REPLACE INTO recommendation_embeddings VALUES(?,?,?,?,?)')
+    .run('Movie:99921',model,hash,JSON.stringify(vector),Date.now()+100000);
+  insert('incompatible-encoder',unitVec(384,1));
+  assert.equal(loadLatestEmbeddings(['Movie:99921']).size,0);
+  insert(SEMANTIC_ENCODER_VERSION,unitVec(384,1));
+  assert.equal(loadLatestEmbeddings(['Movie:99921']).size,1);
+  indexCatalogItems([{...item,overview:item.overview+' A completely different plot unfolds.'}]);
+  assert.equal(loadLatestEmbeddings(['Movie:99921']).size,0);
+});
+
+test('model writes reject stale trainers and checkpoints restore optimizer state', async () => {
+  const {loadModelV2,saveModelV2}=await import('@/recommender/registry');
+  const first=loadModelV2('cas-profile'),stale=loadModelV2('cas-profile');
+  first.updates++;first.adam.step=17;saveModelV2(first);
+  stale.updates++;
+  assert.throws(()=>saveModelV2(stale),/changed during training/);
+  const checkpoint=standaloneRecommender.createCheckpoint('cas-profile');
+  const next=loadModelV2('cas-profile');next.updates++;next.adam.step=99;saveModelV2(next);
+  assert.equal(standaloneRecommender.rollbackToCheckpoint(checkpoint.checkpointId).ok,true);
+  assert.equal(loadModelV2('cas-profile').adam.step,17);
+  assert.equal(loadModelV2('cas-profile').updates,first.updates);
+});
+
+test('shared system boundary shadows related titles and automatic policy without changing their decisions', async () => {
+  const {systemRecommender}=await import('@/recommender/system');
+  const item=(id:number)=>({id:`tmdb-movie-${id}`,tmdbId:id,title:'Related pick',type:'Movie' as const,genres:['Drama'],overview:'',posterUrl:'',backdropUrl:'',source:'tmdb' as const,status:'not_requested' as const});
+  const input=[item(99031),item(99032)];
+  const related=await systemRecommender.related('account-b-profile',input,null);
+  assert.deepEqual(related.map(i=>i.tmdbId),input.map(i=>i.tmdbId));
+  assert.ok(related.every(i=>i.recommendation?.id));
+  const db=stateDatabase();
+  const before=(db.prepare('SELECT COUNT(*) n FROM recommender_observations').get() as {n:number}).n;
+  systemRecommender.recordPolicyCandidate('history-b',related[0],1.5);
+  assert.equal((db.prepare('SELECT COUNT(*) n FROM recommender_observations').get() as {n:number}).n,before,'automatic choices are not user feedback');
 });

@@ -534,6 +534,13 @@ export function applyAdamWStep(
   return unflattenWeights(params);
 }
 
+export const PROVIDER_FEATURE_INDICES = [0,2,5,6,17,18,19,20] as const;
+export function withoutProviderFeatures(features:Float32Array):Float32Array {
+  const copy=new Float32Array(features);
+  for(const index of PROVIDER_FEATURE_INDICES) copy[index]=0;
+  return copy;
+}
+
 /** Train one pointwise BCE example (optionally paired with a negative for joint BPR ranking loss). */
 export function trainStepV2(
   w: WideDeepFMWeights,
@@ -556,21 +563,26 @@ export function trainStepV2(
   }> = [],
   lr = 0.015,
   priorLambda = 0.02,
+  providerDropout = 0.25,
 ): WideDeepFMWeights {
   if (!batch.length && !pairs.length) return w;
+  const random=mulberry32(adam.step+9173);
+  const drop=()=>random()<Math.max(0,Math.min(1,providerDropout));
   const grad = new Float32Array(TOTAL_V2_PARAMS);
   const denom = Math.max(1, batch.length + pairs.length);
 
   for (const ex of batch) {
-    const out = forwardV2(w, ex.features, ex.itemEmb, ex.userCentroid);
+    const features=drop()?withoutProviderFeatures(ex.features):ex.features;
+    const out = forwardV2(w, features, ex.itemEmb, ex.userCentroid);
     const dLogit = ((out.prob - ex.label) * ex.weight) / denom;
     accumulateGradients(w, dLogit, out.cache, grad, ex.itemEmb, ex.userCentroid);
   }
 
   // Pairwise BPR loss: -log(sigmoid(logit_pos - logit_neg))
   for (const pair of pairs) {
-    const pos = forwardV2(w, pair.posFeatures, pair.posEmb, pair.userCentroid);
-    const neg = forwardV2(w, pair.negFeatures, pair.negEmb, pair.userCentroid);
+    const masked=drop();
+    const pos = forwardV2(w, masked?withoutProviderFeatures(pair.posFeatures):pair.posFeatures, pair.posEmb, pair.userCentroid);
+    const neg = forwardV2(w, masked?withoutProviderFeatures(pair.negFeatures):pair.negFeatures, pair.negEmb, pair.userCentroid);
     const diffProb = sigmoid(pos.logit - neg.logit);
     const dDiff = (-(1 - diffProb) * pair.weight) / denom;
     accumulateGradients(w, dDiff, pos.cache, grad, pair.posEmb, pair.userCentroid);

@@ -107,6 +107,8 @@ export function ensureRegistryTables() {
       CREATE INDEX IF NOT EXISTS idx_rec_events_pending ON recommender_events(settled, created_at);
       CREATE INDEX IF NOT EXISTS idx_rec_events_eval ON recommender_events(profile_id, evaluated, created_at DESC);
 
+      CREATE TABLE IF NOT EXISTS recommender_replay_context (
+        replay_id INTEGER PRIMARY KEY, item_embedding TEXT, user_embedding TEXT, opportunity TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS recommender_replay (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         profile_id TEXT NOT NULL,
@@ -150,17 +152,26 @@ export interface StoredModelV2 {
   baselineBrierSum: number;
   warmStartedAt: number;
   updatedAt: number;
+  revision:number;
 }
 
 export function loadModelV2(profileId: string, fallbackWeights?: WideDeepFMWeights): StoredModelV2 {
   const db = ensureRegistryTables();
   const pid = (profileId || 'default').trim() || 'default';
   const row = db.prepare('SELECT * FROM recommender_models_v2 WHERE profile_id=?').get(pid) as Record<string, unknown> | undefined;
-  if (row && Number(row.schema_version) === MODEL_SCHEMA_VERSION && Number(row.param_count) === TOTAL_V2_PARAMS) {
+  let decoded: {weights:WideDeepFMWeights;adam:AdamState}|undefined;
+  if(row && Number(row.schema_version)===MODEL_SCHEMA_VERSION && Number(row.param_count)===TOTAL_V2_PARAMS){
+    try{
+      const weights=deserializeWeights(row.weights_blob as Uint8Array),adam=deserializeAdamState(row.adam_blob as Uint8Array);
+      const finite=Object.values(weights).every(value=>typeof value==='number'?Number.isFinite(value):value.every(Number.isFinite));
+      if(finite&&Number.isSafeInteger(adam.step)&&adam.step>=0&&adam.m.every(Number.isFinite)&&adam.v.every(v=>Number.isFinite(v)&&v>=0))decoded={weights,adam};
+    }catch{/* Quarantine incompatible/corrupt artifacts; live fallback remains usable. */}
+  }
+  if (row && decoded) {
     return {
       profileId: pid,
-      weights: deserializeWeights(row.weights_blob as Uint8Array),
-      adam: deserializeAdamState(row.adam_blob as Uint8Array),
+      weights:decoded.weights,
+      adam:decoded.adam,
       updates: Number(row.updates || 0),
       positives: Number(row.positives || 0),
       negatives: Number(row.negatives || 0),
@@ -172,12 +183,14 @@ export function loadModelV2(profileId: string, fallbackWeights?: WideDeepFMWeigh
       baselineBrierSum: Number(row.baseline_brier_sum || 0),
       warmStartedAt: Number(row.warm_started_at || 0),
       updatedAt: Number(row.updated_at || Date.now()),
+      revision:Number(row.updated_at),
     };
   }
 
   if (row) {
     db.exec('CREATE TABLE IF NOT EXISTS recommender_legacy_models AS SELECT * FROM recommender_models_v2 WHERE 0');
     db.prepare('INSERT INTO recommender_legacy_models SELECT * FROM recommender_models_v2 WHERE profile_id=?').run(pid);
+    db.prepare('DELETE FROM recommender_replay WHERE profile_id=?').run(pid);
   }
   const weights = fallbackWeights ? cloneWeights(fallbackWeights) : createInitialWeights(pid, isKidsProfile(pid));
   const adam = createAdamState();
@@ -205,6 +218,7 @@ export function loadModelV2(profileId: string, fallbackWeights?: WideDeepFMWeigh
     baselineBrierSum: 0,
     warmStartedAt: 0,
     updatedAt: now,
+    revision:now,
   };
 }
 
@@ -221,12 +235,13 @@ export function loadProfileModelWithPrior(profileId: string): {
 
 export function saveModelV2(model: StoredModelV2): void {
   const db = ensureRegistryTables();
-  db.prepare(`
+  model.updatedAt=Math.max(model.updatedAt,model.revision+1);
+  const written=db.prepare(`
     UPDATE recommender_models_v2
     SET weights_blob=?, adam_blob=?, updates=?, positives=?, negatives=?,
         shadow_evaluated=?, v2_wins=?, baseline_wins=?, ties=?,
         v2_brier_sum=?, baseline_brier_sum=?, warm_started_at=?, updated_at=?
-    WHERE profile_id=?
+    WHERE profile_id=? AND updated_at=?
   `).run(
     serializeWeights(model.weights),
     serializeAdamState(model.adam),
@@ -242,7 +257,10 @@ export function saveModelV2(model: StoredModelV2): void {
     model.warmStartedAt,
     model.updatedAt,
     model.profileId,
+    model.revision,
   );
+  if(!written.changes)throw new Error('Model changed during training; retry from latest checkpoint');
+  model.revision=model.updatedAt;
 }
 
 export function getStageConfig(): RecommenderStageConfig {
@@ -251,7 +269,7 @@ export function getStageConfig(): RecommenderStageConfig {
     const row = db.prepare("SELECT value FROM metadata WHERE name='recommender_stage_config'").get() as { value?: string } | undefined;
     if (!row?.value) return { ...DEFAULT_STAGE_CONFIG };
     const parsed = JSON.parse(row.value) as Partial<RecommenderStageConfig>;
-    const stage: ModelStage = parsed.stage === 'blended' || parsed.stage === 'live' ? parsed.stage : 'shadow';
+    const stage: ModelStage = process.env.RECOMMENDER_ALLOW_PROMOTION==='1' && (parsed.stage === 'blended' || parsed.stage === 'live') ? parsed.stage : 'shadow';
     const blendWeight = typeof parsed.blendWeight === 'number' && Number.isFinite(parsed.blendWeight)
       ? Math.max(0.05, Math.min(1, parsed.blendWeight))
       : DEFAULT_STAGE_CONFIG.blendWeight;
@@ -265,6 +283,7 @@ export function getStageConfig(): RecommenderStageConfig {
 }
 
 export function saveStageConfig(patch: Partial<RecommenderStageConfig>): RecommenderStageConfig {
+  if(patch.stage && patch.stage!=='shadow' && process.env.RECOMMENDER_ALLOW_PROMOTION!=='1')throw new Error('Learning-only mode: live promotion is disabled');
   const cur = getStageConfig();
   const next: RecommenderStageConfig = {
     stage: patch.stage === 'shadow' || patch.stage === 'blended' || patch.stage === 'live' ? patch.stage : cur.stage,
@@ -358,7 +377,8 @@ export function rollbackToCheckpoint(checkpointId: string): { ok: boolean; profi
   const weights = deserializeWeights(row.weights_blob as Uint8Array);
   const state = db.prepare('SELECT * FROM recommender_checkpoint_state WHERE checkpoint_id=?').get(checkpointId) as {state_json:string;adam_blob:Uint8Array}|undefined;
   if (!state) return {ok:false};
-  const current = { ...loadModelV2(profileId), ...JSON.parse(state.state_json), profileId } as StoredModelV2;
+  const latest=loadModelV2(profileId);
+  const current = { ...latest, ...JSON.parse(state.state_json), profileId,revision:latest.revision } as StoredModelV2;
   current.weights = weights;
   current.adam = deserializeAdamState(state.adam_blob);
   current.updatedAt = Date.now();
@@ -374,11 +394,14 @@ export function addReplayExample(
   sampleWeight: number,
   features: number[],
   nowMs = Date.now(),
+  context?: {itemEmb?:ArrayLike<number>|null;userCentroid?:ArrayLike<number>|null;opportunity?:string},
 ): void {
   const db = ensureRegistryTables();
-  db.prepare(
+  const inserted = db.prepare(
     'INSERT INTO recommender_replay (profile_id, content_key, row_id, label, sample_weight, features_json, created_at) VALUES (?,?,?,?,?,?,?)',
   ).run(profileId, contentKey, rowId, label, sampleWeight, JSON.stringify(features), nowMs);
+  if(context)db.prepare('INSERT INTO recommender_replay_context VALUES(?,?,?,?)').run(Number(inserted.lastInsertRowid),
+    context.itemEmb?JSON.stringify(Array.from(context.itemEmb)):null,context.userCentroid?JSON.stringify(Array.from(context.userCentroid)):null,context.opportunity||'');
 
   const count = Number((db.prepare('SELECT COUNT(*) n FROM recommender_replay WHERE profile_id=?').get(profileId) as { n: number }).n || 0);
   if (count > MAX_REPLAY_PER_PROFILE + 100) {
@@ -397,12 +420,13 @@ export function sampleReplayBatch(profileId: string, label: 0 | 1, limit: number
   label: 0 | 1;
   sampleWeight: number;
   features: number[];
+  itemEmb:number[]|null;userCentroid:number[]|null;opportunity:string;
 }> {
   const db = ensureRegistryTables();
   const rows = db.prepare(
-    'SELECT content_key, row_id, label, sample_weight, features_json FROM recommender_replay WHERE profile_id=? AND label=? ORDER BY RANDOM() LIMIT ?',
+    'SELECT r.*,c.item_embedding,c.user_embedding,c.opportunity FROM recommender_replay r LEFT JOIN recommender_replay_context c ON c.replay_id=r.id WHERE profile_id=? AND label=? ORDER BY RANDOM() LIMIT ?',
   ).all(profileId, label, limit) as Array<{
-    content_key: string; row_id: string; label: number; sample_weight: number; features_json: string;
+    content_key: string; row_id: string; label: number; sample_weight: number; features_json: string;item_embedding:string|null;user_embedding:string|null;opportunity:string|null;
   }>;
   return rows.map(r => ({
     contentKey: r.content_key,
@@ -410,11 +434,22 @@ export function sampleReplayBatch(profileId: string, label: 0 | 1, limit: number
     label: r.label ? 1 : 0,
     sampleWeight: r.sample_weight,
     features: JSON.parse(r.features_json) as number[],
+    itemEmb:r.item_embedding?JSON.parse(r.item_embedding):null,userCentroid:r.user_embedding?JSON.parse(r.user_embedding):null,opportunity:r.opportunity||'',
   }));
 }
 
 export function pruneEventLog(): void {
   const db = ensureRegistryTables();
+  observationDatabase();
+  db.exec('DELETE FROM recommender_replay_context WHERE replay_id NOT IN (SELECT id FROM recommender_replay)');
+  // Preserve unprocessed work; bound processed logs and abandoned, unobserved snapshots.
+  db.prepare(`DELETE FROM recommender_observations WHERE id IN (
+    SELECT o.id FROM recommender_observations o JOIN recommender_observation_state s ON s.observation_id=o.id
+    ORDER BY o.id DESC LIMIT -1 OFFSET 50000)`).run();
+  db.exec('DELETE FROM recommender_observation_state WHERE observation_id NOT IN (SELECT id FROM recommender_observations)');
+  db.prepare(`DELETE FROM recommender_exposures WHERE rowid IN (SELECT e.rowid FROM recommender_exposures e
+    WHERE NOT EXISTS(SELECT 1 FROM recommender_observations o WHERE o.profile_id=e.profile_id AND o.recommendation_id=e.recommendation_id AND o.content_key=e.content_key)
+    ORDER BY e.created_at DESC LIMIT -1 OFFSET 20000)`).run();
   const count = Number((db.prepare('SELECT COUNT(*) n FROM recommender_events').get() as { n: number }).n || 0);
   if (count > MAX_EVENTS_RETAINED) {
     db.prepare('DELETE FROM recommender_events WHERE id NOT IN (SELECT id FROM recommender_events ORDER BY id DESC LIMIT ?)').run(MAX_EVENTS_RETAINED);
@@ -528,4 +563,9 @@ export function resetProfileV2(profileId: string): void {
   observationDatabase().prepare('DELETE FROM recommender_exposures WHERE profile_id=?').run(pid);
   observationDatabase().prepare('DELETE FROM recommender_observations WHERE profile_id=?').run(pid);
   observationDatabase().prepare('DELETE FROM recommender_training_jobs WHERE profile_id=?').run(pid);
+  observationDatabase().prepare('DELETE FROM recommender_profile_training_state WHERE profile_id=?').run(pid);
+  for(const table of ['recommender_events','recommender_checkpoints','recommender_legacy_models','recommender_text_shadow','recommender_retrieval_shadow','recommender_policy_shadow']) {
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(table))db.prepare(`DELETE FROM ${table} WHERE profile_id=?`).run(pid);
+  }
+  db.exec('DELETE FROM recommender_checkpoint_state WHERE checkpoint_id NOT IN (SELECT checkpoint_id FROM recommender_checkpoints)');
 }

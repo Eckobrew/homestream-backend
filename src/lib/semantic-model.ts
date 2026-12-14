@@ -5,6 +5,7 @@ import type {InferenceSession,Tensor} from 'onnxruntime-web';
 const digest=(bytes:Uint8Array|string)=>createHash('sha256').update(bytes).digest('hex');
 export const MODEL_REVISION='751bff37182d3f1213fa05d7196b954e230abad9';
 export const MODEL_HASHES:Record<string,string>={"tokenizer.json": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0", "tokenizer_config.json": "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3", "onnx/model_quantized.onnx": "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1"};
+export const SEMANTIC_ENCODER_VERSION=`minilm:${MODEL_REVISION}:${MODEL_HASHES['onnx/model_quantized.onnx']}`;
 export interface TextEncoder {version:string;encode(text:string):Promise<number[]>;close():Promise<void>;}
 /** Local files only: model/tokenizer downloads are an explicit preparation step. */
 export async function loadSemanticModel(directory:string):Promise<TextEncoder> {
@@ -20,7 +21,7 @@ export async function loadSemanticModel(directory:string):Promise<TextEncoder> {
   ort.env.wasm.numThreads=1;ort.env.wasm.proxy=false;
   const tokenizer=new Tokenizer(JSON.parse(files['tokenizer.json'].toString()),JSON.parse(files['tokenizer_config.json'].toString()));
   const session:InferenceSession=await ort.InferenceSession.create(files['onnx/model_quantized.onnx'],{executionProviders:['wasm'],graphOptimizationLevel:'all'});
-  return {version:`minilm:${MODEL_REVISION}:${manifest.files['onnx/model_quantized.onnx']}`,async encode(text) {
+  return {version:SEMANTIC_ENCODER_VERSION,async encode(text) {
     const encoded=tokenizer.encode(text),tokens=encoded.ids.length>256?[...encoded.ids.slice(0,255),encoded.ids.at(-1)!]:encoded.ids;
     const feeds:Record<string,Tensor>={};
     for(const name of session.inputNames) {
