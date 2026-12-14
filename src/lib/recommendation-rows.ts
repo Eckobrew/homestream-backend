@@ -56,11 +56,14 @@ export function rankRowTitles(row: RecommendationRow, genres: string[], profile:
     .map(entry => entry.item);
 }
 
-function overlap(a: MediaItem[], b: MediaItem[]): number {
-  const left = new Set(a.slice(0, 20).map(recommendationKey));
-  const right = new Set(b.slice(0, 20).map(recommendationKey));
+function jaccard(a: MediaItem[], b: MediaItem[]): number {
+  const left = new Set(a.map(recommendationKey));
+  const right = new Set(b.map(recommendationKey));
   const intersection = [...left].filter(key => right.has(key)).length;
   return intersection / Math.max(1, new Set([...left, ...right]).size);
+}
+function overlap(a: MediaItem[], b: MediaItem[]): number {
+  return Math.max(jaccard(a.slice(0, 20), b.slice(0, 20)), jaccard(a, b));
 }
 function dominantType(items: MediaItem[]): string {
   const movies = items.filter(i => i.type === 'Movie').length / Math.max(1, items.length);

@@ -1,6 +1,7 @@
 import { enrichCandidates } from './recommendation-enrichment';
 import { semanticShadowScores, semanticSupport } from './recommendation-semantic';
 import { rememberOnlineCandidates } from './recommendation-online-ranker';
+import { standaloneRecommender } from '@/recommender/engine';
 import { TraktSuggestions } from './trakt';
 import { getServerConfig } from './config';
 import { fuseCandidates, type CandidateList } from './recommendation-fusion';
@@ -544,7 +545,15 @@ export class SmartRecommendationEngine {
       metadataSupport,
       semanticScores: semanticShadowScores(userId || 'default'),
     });
-    return sections;
+    return standaloneRecommender.indexAndScoreFeed(userId || 'default', sections, {
+      signals,
+      fusionScores: fusion.scores,
+      fusionSources: fusion.sources,
+      metadataSupport,
+      watchedItems: ctx.watchedItems,
+      libraryItems: ctx.libraryItems,
+      isKids: isKidsMode,
+    });
   }
 
   async getPersonalizedSections(userId?: string): Promise<MediaRowSection[]> {

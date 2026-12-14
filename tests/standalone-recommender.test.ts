@@ -1,0 +1,292 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const dir = mkdtempSync(join(tmpdir(), 'homestream-rec-v2-'));
+process.env.DATA_DIR = dir;
+process.env.HOMESTREAM_SESSION_SECRET = 'standalone-recommender-test-secret-0123456789abcdef';
+
+const { closeStateDatabases, stateDatabase, writeState } = await import('@/state/database');
+const { createApp } = await import('@/app');
+const { createSession } = await import('@/lib/session');
+const { recordRecommendationEvent, recommendationSignals, viewingContext } = await import('@/lib/recommendation-signals');
+const {
+  TOTAL_V2_PARAMS,
+  accumulateGradients,
+  createAdamState,
+  createInitialWeights,
+  deserializeAdamState,
+  deserializeWeights,
+  flattenWeights,
+  forwardV2,
+  serializeAdamState,
+  serializeWeights,
+  trainStepV2,
+  unflattenWeights,
+} = await import('@/recommender/model-v2');
+const { EMB_IN_DIM, NUM_FEATURES_24 } = await import('@/recommender/types');
+const { indexCatalogItems } = await import('@/recommender/retrieval');
+const { standaloneRecommender } = await import('@/recommender/engine');
+
+test.after(() => {
+  closeStateDatabases();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function unitVec(dim: number, peakIndex: number): number[] {
+  const v = new Array<number>(dim).fill(0);
+  v[peakIndex % dim] = 0.85;
+  v[(peakIndex + 17) % dim] = 0.52678268764;
+  return v;
+}
+
+test('v2-wide-deep-fm has exact 13,882 parameters, lossless serialization, and exact analytical gradients across Wide/FM/MLP/Two-Tower', () => {
+  assert.equal(TOTAL_V2_PARAMS, 13882);
+  const w = createInitialWeights('grad-check', false);
+  const flat = flattenWeights(w);
+  assert.equal(flat.length, 13882);
+
+  // Round-trip weights & Adam state serialization
+  const roundW = deserializeWeights(serializeWeights(w));
+  assert.deepEqual(Array.from(flattenWeights(roundW)), Array.from(flat));
+  const adam = createAdamState();
+  adam.step = 7;
+  adam.m[42] = 0.125;
+  adam.v[1000] = 0.0025;
+  const roundAdam = deserializeAdamState(serializeAdamState(adam));
+  assert.equal(roundAdam.step, 7);
+  assert.ok(Math.abs(roundAdam.m[42] - 0.125) < 1e-6);
+  assert.ok(Math.abs(roundAdam.v[1000] - 0.0025) < 1e-6);
+
+  // Numerical finite-difference gradient check across sample indices in all 4 components
+  const x = new Float32Array(NUM_FEATURES_24);
+  for (let i = 0; i < NUM_FEATURES_24; i++) x[i] = ((i * 7) % 10) / 10;
+  const itemEmb = unitVec(EMB_IN_DIM, 5);
+  const userEmb = unitVec(EMB_IN_DIM, 11);
+
+  const out = forwardV2(w, x, itemEmb, userEmb);
+  const grad = new Float32Array(TOTAL_V2_PARAMS);
+  accumulateGradients(w, 1.0, out.cache, grad, itemEmb, userEmb);
+
+  const eps = 1e-3;
+  // Indices spanning: wideW(0), wideB(24), fmV(30), mlp1W(300), mlp1B(990), mlp2W(1100), mlpOutW(1550), towerW(2000), towerB(13860)
+  for (const idx of [0, 24, 30, 300, 990, 1100, 1550, 2000, 13860]) {
+    const plus = new Float32Array(flat);
+    plus[idx] += eps;
+    const minus = new Float32Array(flat);
+    minus[idx] -= eps;
+    const fPlus = forwardV2(unflattenWeights(plus), x, itemEmb, userEmb).logit;
+    const fMinus = forwardV2(unflattenWeights(minus), x, itemEmb, userEmb).logit;
+    const numeric = (fPlus - fMinus) / (2 * eps);
+    assert.ok(
+      Math.abs(grad[idx] - numeric) < 2e-2,
+      `Gradient mismatch at param ${idx}: analytical=${grad[idx]}, numeric=${numeric}`,
+    );
+  }
+});
+
+test('v2-wide-deep-fm learns non-linear feature interactions (XOR context) with pairwise BPR + AdamW', () => {
+  let w = createInitialWeights('xor-test', false);
+  const prior = createInitialWeights('xor-test', false);
+  const adam = createAdamState();
+
+  const makeVec = (a: number, b: number) => {
+    const x = new Float32Array(NUM_FEATURES_24);
+    x[13] = a; // timeEvening
+    x[11] = b; // runtimeShort
+    x[1] = 0.5;
+    return x;
+  };
+  const pos1 = makeVec(1, 1); // evening + short -> like
+  const pos2 = makeVec(0, 0); // daytime + regular -> like
+  const neg1 = makeVec(1, 0); // evening + long -> skip
+  const neg2 = makeVec(0, 1); // daytime + short -> skip
+
+  for (let step = 0; step < 80; step++) {
+    w = trainStepV2(
+      w,
+      adam,
+      prior,
+      [
+        { features: pos1, label: 1, weight: 1 },
+        { features: pos2, label: 1, weight: 1 },
+        { features: neg1, label: 0, weight: 1 },
+        { features: neg2, label: 0, weight: 1 },
+      ],
+      [
+        { posFeatures: pos1, negFeatures: neg1, weight: 1 },
+        { posFeatures: pos2, negFeatures: neg2, weight: 1 },
+      ],
+      0.03,
+      0.001,
+    );
+  }
+
+  assert.ok(forwardV2(w, pos1).prob > 0.75, 'pos1 should score high');
+  assert.ok(forwardV2(w, pos2).prob > 0.75, 'pos2 should score high');
+  assert.ok(forwardV2(w, neg1).prob < 0.25, 'neg1 should score low');
+  assert.ok(forwardV2(w, neg2).prob < 0.25, 'neg2 should score low');
+});
+
+test('standalone recommender runs shadow tournament, warm-start, Two-Tower retrieval, checkpoints, stage control, and JSONL export', async () => {
+  const db = stateDatabase();
+  writeState('profiles', [
+    { id: 'nathan', name: 'Nathan', isAdministrator: true, isKids: false },
+    { id: 'kid-1', name: 'Kid', isAdministrator: false, isKids: true, kidsRating: 'PG' },
+  ]);
+
+  // Seed MiniLM embeddings for 6 catalog titles (2 watched Sci-Fi Thrillers, 2 similar unwatched Sci-Fi Thrillers, 2 dissimilar Rom-Coms)
+  db.exec(`CREATE TABLE IF NOT EXISTS recommendation_embeddings (
+    content_key TEXT NOT NULL, model TEXT NOT NULL, text_hash TEXT NOT NULL, vector TEXT NOT NULL, expires INTEGER NOT NULL,
+    PRIMARY KEY(content_key, model))`);
+  const future = Date.now() + 7 * 86_400_000;
+  const seedEmb = (key: string, peak: number) => {
+    db.prepare('INSERT OR REPLACE INTO recommendation_embeddings VALUES(?,?,?,?,?)')
+      .run(key, 'minilm:test', 'h', JSON.stringify(unitVec(EMB_IN_DIM, peak)), future);
+  };
+  seedEmb('Movie:101', 10);
+  seedEmb('Movie:102', 10);
+  seedEmb('Movie:201', 10); // closely aligned with watched!
+  seedEmb('Movie:202', 10); // closely aligned with watched!
+  seedEmb('Movie:301', 180); // orthogonal
+  seedEmb('Movie:302', 220); // orthogonal
+
+  const makeMovie = (tmdbId: number, title: string, genres: string[], rating = 8.2) => ({
+    id: `tmdb-movie-${tmdbId}`,
+    tmdbId,
+    type: 'Movie' as const,
+    title,
+    year: 2024,
+    genres,
+    overview: 'A detailed plot overview with more than forty characters for semantic testing.',
+    communityRating: rating,
+    posterUrl: '',
+    backdropUrl: '',
+    source: 'tmdb' as const,
+    status: 'not_requested' as const,
+  });
+
+  const watched1 = makeMovie(101, 'Watched Sci-Fi 1', ['Sci-Fi', 'Thriller'], 8.5);
+  const watched2 = makeMovie(102, 'Watched Sci-Fi 2', ['Sci-Fi', 'Thriller'], 8.4);
+  const candGood1 = makeMovie(201, 'Great Sci-Fi Pick', ['Sci-Fi', 'Thriller'], 8.6);
+  const candGood2 = makeMovie(202, 'Novel Local Sci-Fi', ['Sci-Fi', 'Mystery'], 8.3);
+  const candBad1 = makeMovie(301, 'Random Romcom 1', ['Romance', 'Comedy'], 6.2);
+  const candBad2 = makeMovie(302, 'Random Romcom 2', ['Romance', 'Comedy'], 6.0);
+
+  // Record real sustained watches + completions for Nathan (matching playback telemetry: >=120s watch_seconds)
+  for (let i = 0; i < 3; i++) {
+    recordRecommendationEvent('nathan', watched1, 'watch', viewingContext(), '', '', 60);
+    recordRecommendationEvent('nathan', watched2, 'watch', viewingContext(), '', '', 60);
+  }
+  recordRecommendationEvent('nathan', watched1, 'complete', viewingContext(), '', '', 60);
+  recordRecommendationEvent('nathan', watched2, 'complete', viewingContext(), '', '', 60);
+
+  // Index all 6 into local standalone catalog
+  indexCatalogItems([watched1, watched2, candGood1, candGood2, candBad1, candBad2]);
+
+  // Score a feed in shadow mode (candGood2 is local-only, not in external row -> should show up as a novel discovery!)
+  const signals = recommendationSignals('nathan');
+  const sections = [{
+    id: 'recommended-for-you',
+    title: 'Recommended for You',
+    items: [candBad1, candGood1, candBad2],
+  }];
+  const scoredRows = standaloneRecommender.indexAndScoreFeed('nathan', sections, {
+    signals,
+    fusionScores: new Map([['Movie:301', 1.0], ['Movie:201', 0.8], ['Movie:302', 0.6]]),
+    metadataSupport: new Map(),
+    watchedItems: [watched1, watched2],
+  });
+  // Shadow mode must preserve exact baseline ordering
+  assert.deepEqual(scoredRows[0].items.map(i => i.tmdbId), [301, 201, 302]);
+
+  // Simulate impressions + 1 positive sustained watch + 2 settled negatives
+  const now = Date.now();
+  const origin = { id: 'rec-1', rowId: 'recommended-for-you' };
+  standaloneRecommender.observeOutcome('nathan', 'Movie:201', origin, 'impression', 0, now - 20 * 60_000);
+  standaloneRecommender.observeOutcome('nathan', 'Movie:301', origin, 'impression', 0, now - 20 * 60_000);
+  standaloneRecommender.observeOutcome('nathan', 'Movie:302', origin, 'impression', 0, now - 20 * 60_000);
+  standaloneRecommender.observeOutcome('nathan', 'Movie:201', origin, 'sustained', 300, now - 18 * 60_000);
+  const settled = standaloneRecommender.processPendingNegatives(now, 10);
+  assert.equal(settled, 2);
+
+  // Seed cached TMDB, Trakt, MDBList, and Wikidata records so warm-start trains on all cached provider data
+  db.exec(`CREATE TABLE IF NOT EXISTS provider_responses (key TEXT PRIMARY KEY, provider TEXT NOT NULL, identity TEXT NOT NULL, value TEXT NOT NULL, expires INTEGER NOT NULL)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS recommendation_evidence (content_key TEXT NOT NULL, source TEXT NOT NULL, observed INTEGER NOT NULL, expires INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(content_key, source))`);
+  db.prepare('INSERT OR REPLACE INTO provider_responses VALUES(?,?,?,?,?)').run(
+    'tmdb:cached-1', 'tmdb', 'id', JSON.stringify({ results: [{ id: 401, title: 'Cached TMDB Noir', release_date: '2023-05-01', genre_ids: [80, 53], overview: 'Cached TMDB movie overview with plenty of text.', vote_average: 7.9, original_language: 'en' }] }), future,
+  );
+  db.prepare('INSERT OR REPLACE INTO provider_responses VALUES(?,?,?,?,?)').run(
+    'trakt:cached-1', 'trakt', 'id', JSON.stringify([{ movie: { ids: { tmdb: 402 }, title: 'Cached Trakt Indie', year: 2022, genres: ['drama'], rating: 8.1 } }]), future,
+  );
+  db.prepare('INSERT OR REPLACE INTO recommendation_evidence VALUES(?,?,?,?,?)').run(
+    'Movie:101', 'mdblist', now, future, JSON.stringify({ critics: [{ source: 'tomatoes', score: 92, votes: 180 }] }),
+  );
+  db.prepare('INSERT OR REPLACE INTO recommendation_evidence VALUES(?,?,?,?,?)').run(
+    'Movie:101', 'wikidata', now, future, JSON.stringify({ awards: 4, wikidataId: 'Q12345' }),
+  );
+
+  // Warm-start from viewing history + cached TMDB/Trakt/MDBList/Wikidata/MiniLM -> creates checkpoint and updates Two-Tower weights
+  const warm = standaloneRecommender.warmStartProfile('nathan', now);
+  assert.ok(warm.harvestedCatalog >= 2, 'should harvest cached TMDB + Trakt titles');
+  assert.ok(warm.evidenceEnriched >= 1, 'should train with cached MDBList + Wikidata evidence');
+  assert.ok(warm.embeddingsMatched >= 2, 'should train with cached MiniLM embeddings');
+  assert.equal(warm.positivesUsed, 2);
+  assert.ok(warm.negativesUsed >= 2);
+  assert.ok(warm.updates > 0);
+  assert.ok(warm.checkpointId.startsWith('ckpt_'));
+
+  // Preview standalone Two-Tower retrieval without calling TMDB/Trakt: Sci-Fi picks must outrank Romcoms!
+  const preview = standaloneRecommender.previewRetrieval('nathan', 4);
+  assert.equal(preview.candidates.length, 4);
+  assert.ok(['Movie:201', 'Movie:202'].includes(preview.candidates[0].contentKey));
+
+  // Verify checkpoint rollback and JSONL dataset export
+  const ckpt = standaloneRecommender.createCheckpoint('nathan', 'Pre-experiment');
+  const rb = standaloneRecommender.rollbackToCheckpoint(ckpt.checkpointId);
+  assert.equal(rb.ok, true);
+  const jsonl = standaloneRecommender.exportDatasetJsonl(50);
+  assert.ok(jsonl.split('\n').filter(Boolean).length >= 3);
+
+  // Verify admin-only /api/v1/recommender endpoints (blocks kids with 403)
+  const app = createApp();
+  try {
+    const adminTok = await createSession({ id: 'nathan', name: 'Nathan', admin: true }, 'web');
+    const kidTok = await createSession({ id: 'kid-1', name: 'Kid', admin: false }, 'web');
+
+    const statusRes = await app.inject({ method: 'GET', url: '/api/v1/recommender', headers: { cookie: `homeflix_session=${adminTok}` } });
+    assert.equal(statusRes.statusCode, 200);
+    const statusJson = statusRes.json();
+    assert.equal(statusJson.paramCount, 13882);
+    assert.equal(statusJson.featureCount, 24);
+    assert.ok(statusJson.dataset.catalogSize >= 6);
+
+    const exportRes = await app.inject({ method: 'GET', url: '/api/v1/recommender?export=jsonl', headers: { cookie: `homeflix_session=${adminTok}` } });
+    assert.equal(exportRes.statusCode, 200);
+    assert.match(String(exportRes.headers['content-type']), /ndjson/);
+
+    const stageRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/recommender',
+      headers: { cookie: `homeflix_session=${adminTok}` },
+      payload: { action: 'set-stage', stage: 'blended', blendWeight: 0.25 },
+    });
+    assert.equal(stageRes.statusCode, 200);
+    assert.equal(stageRes.json().stageConfig.stage, 'blended');
+
+    // Reset back to shadow
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/recommender',
+      headers: { cookie: `homeflix_session=${adminTok}` },
+      payload: { action: 'set-stage', stage: 'shadow' },
+    });
+
+    const kidRes = await app.inject({ method: 'GET', url: '/api/v1/recommender?userId=kid-1', headers: { cookie: `homeflix_session=${kidTok}` } });
+    assert.equal(kidRes.statusCode, 403);
+  } finally {
+    await app.close();
+  }
+});

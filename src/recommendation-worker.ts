@@ -3,6 +3,7 @@ import { warmFeedArtwork, pruneArtworkCache, stopArtworkWarmup } from './lib/art
 import { runAutoRequestCycle } from './lib/auto-requests';
 import { warmEnrichmentStep } from './lib/recommendation-enrichment';
 import { processPendingOnlineNegatives } from './lib/recommendation-online-ranker';
+import { standaloneRecommender } from './recommender/engine';
 import { warmSemanticStep } from './lib/recommendation-semantic';
 import { claimFeedBuild, finishFeedBuild, renewFeedBuild } from './lib/recommendation-jobs';
 import { buildHome } from './services/home/handler';
@@ -17,7 +18,7 @@ let stopping = false;
 for (const signal of ['SIGTERM','SIGINT']) process.once(signal, () => { stopping = true; void stopArtworkWarmup(); });
 while (!stopping) {
   try {
-    if (Date.now()-lastCleanup > 60000) { pruneProviderCache(); await pruneArtworkCache(); processPendingOnlineNegatives(); lastCleanup=Date.now(); }
+    if (Date.now()-lastCleanup > 60000) { pruneProviderCache(); await pruneArtworkCache(); processPendingOnlineNegatives(); standaloneRecommender.processPendingNegatives(); lastCleanup=Date.now(); }
     if (!stopping && Date.now()-lastAutoRequest > 15 * 60000) {
       lastAutoRequest = Date.now();
       await runAutoRequestCycle().catch(() => {});

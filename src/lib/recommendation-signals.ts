@@ -1,5 +1,6 @@
 import { recordSourceOutcome, resetSourceLearning } from './recommendation-source-learning';
 import { recordOnlineOutcome, resetOnlineRanker } from './recommendation-online-ranker';
+import { standaloneRecommender } from '@/recommender/engine';
 import { randomUUID } from 'node:crypto';
 import { playbackTarget, rememberPlaybackAvailability } from './playback-availability';
 import { readState, stateDatabase } from '@/state/database';
@@ -132,6 +133,7 @@ export function resetRecommendations(profile: string) {
   try {
     resetSourceLearning(profile);
     resetOnlineRanker(profile);
+    standaloneRecommender.resetProfile(profile);
     for (const table of ['recommendation_feedback', 'recommendation_activity', 'recommendation_events', 'recommendation_playback_sessions', 'recommendation_attributions']) db.prepare(`DELETE FROM ${table} WHERE profile_id=?`).run(profile);
     db.prepare(`INSERT INTO recommendation_settings(profile_id,setup_done,history_since,revision) VALUES(?,0,?,1)
       ON CONFLICT(profile_id) DO UPDATE SET setup_done=0,history_since=excluded.history_since,revision=revision+1`).run(profile, Date.now());
@@ -181,6 +183,7 @@ function attribute(profile: string, item: MediaItem, origin: RecommendationOrigi
   const db = learningDatabase();
   recordSourceOutcome(profile, contentKey(item), origin, event, seconds);
   recordOnlineOutcome(profile, contentKey(item), origin, event, seconds);
+  standaloneRecommender.observeOutcome(profile, contentKey(item), origin, event, seconds);
   db.prepare(`INSERT OR IGNORE INTO recommendation_attributions(profile_id,recommendation_id,content_key,row_id,artwork,variant,shown_at)
     VALUES(?,?,?,?,?,?,?)`).run(profile, origin.id, contentKey(item), origin.rowId, origin.artwork || '', experimentVariant(profile), Date.now());
   const column = { detail: 'details', click: 'details', attempt: 'attempts', play: 'plays', failure: 'failures', watch: 'watch_seconds', complete: 'completed', impression: undefined }[event];
