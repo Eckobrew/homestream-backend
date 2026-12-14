@@ -144,7 +144,7 @@ export const mobileOperations: Operation[] = operations.filter(({ path }) =>
     || path === 'books' || path.startsWith('books/')
 ).map(operation => ({...operation}));
 function native(path:string,method:string,response:Schema,query:Record<string,Schema>={},body?:Schema,extra:Partial<Operation>={}) { mobileOperations.push({path,method,response,query:{userId:id,...query},body,...extra}); }
-native('discovery','GET',object({apiVersion:integer,appName:text,cast:boolean,pairing:text,localPairing:boolean}),{},undefined,{public:true});
+native('discovery','GET',object({apiVersion:integer,appName:text,serverId:text,cast:boolean,pairing:text,localPairing:boolean}),{},undefined,{public:true});
 native('capabilities','GET',object(),{},undefined,{responseModel:'Capabilities'});
 native('auth/users','GET',object({users:list(profile)}),{},undefined,{public:true});
 native('auth/login','POST',object({user:profile,token:text}),{},object({username:{type:'string',minLength:1,maxLength:200},password:text},['username','password']),{public:true});

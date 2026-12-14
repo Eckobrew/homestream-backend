@@ -16,7 +16,8 @@ import { parentalResource } from '@/lib/parental-resource';
 import { denyPasswordlessAdultLogin, isKids, KIDS_LIMITS, kidsPolicyRevision, parentPinConfigured, requireParentPin } from '@/lib/parental-store';
 import { selectDeviceProfile, isValidDeviceToken, isLocallyPairedDeviceToken, registerDevice } from '@/lib/devices';
 import { manageProfile, ProfileError, STOCK_AVATARS } from '@/lib/profile-management';
-import { timingSafeEqual } from 'crypto';
+import { randomUUID, timingSafeEqual } from 'crypto';
+import { stateDatabase } from '@/state/database';
 import { HttpRequest, HttpResponse } from '@/http';
 import { MediaItem } from '@/types';
 import { GET as home } from '@/services/home/handler';
@@ -78,6 +79,16 @@ function directLocal(_request: HttpRequest): boolean {
   return Boolean(peer && (peer.direct || peer.localPairing) && isLocalOrTailscaleIp(peer.clientIp));
 }
 
+function getDiscoveryServerId(): string {
+  const db = stateDatabase();
+  const row = db.prepare('SELECT value FROM metadata WHERE name=?').get('discovery_server_id') as { value: string } | undefined;
+  if (row?.value && row.value.trim().length >= 8) return row.value.trim();
+  const id = randomUUID();
+  db.prepare('INSERT OR IGNORE INTO metadata(name,value) VALUES (?,?)').run('discovery_server_id', id);
+  const stored = db.prepare('SELECT value FROM metadata WHERE name=?').get('discovery_server_id') as { value: string } | undefined;
+  return stored?.value?.trim() || id;
+}
+
 async function dispatch(request: HttpRequest, context: Context) {
   const params = await context.params;
   const route = params.path.join('/');
@@ -86,6 +97,7 @@ async function dispatch(request: HttpRequest, context: Context) {
     return HttpResponse.json({
       apiVersion: 1,
       appName: getServerConfig().appName || 'HomeStream',
+      serverId: getDiscoveryServerId(),
       cast: true,
       pairing: 'local',
       localPairing: directLocal(request),
