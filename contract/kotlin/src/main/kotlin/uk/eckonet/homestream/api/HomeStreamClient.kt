@@ -44,6 +44,32 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         return execute(url.build().toString(), "POST", json.encodeToString(body), null)
     }
 
+    fun `web_get_auto_requests`(query: WebGetAutoRequestsQuery): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("auto-requests")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "GET", null, null)
+    }
+
+    fun `web_post_auto_requests`(query: WebPostAutoRequestsQuery, body: WebPostAutoRequestsBody): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("auto-requests")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
+    fun `web_get_recommender`(query: WebGetRecommenderQuery): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("recommender")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        query.`export`?.let { url.addQueryParameter("export", it.toString()) }
+        query.`limit`?.let { url.addQueryParameter("limit", it.toString()) }
+        return execute(url.build().toString(), "GET", null, null)
+    }
+
+    fun `web_post_recommender`(query: WebPostRecommenderQuery, body: WebPostRecommenderBody): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("recommender")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
     fun `web_get_config`(query: WebGetConfigQuery): ApiResponse<PublicConfig> {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("config")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
@@ -60,6 +86,8 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
     fun `web_get_home`(query: WebGetHomeQuery): ApiResponse<HomeResponse> {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("home")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        query.`pageSize`?.let { url.addQueryParameter("pageSize", it.toString()) }
+        query.`cursor`?.let { url.addQueryParameter("cursor", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
 
@@ -221,6 +249,12 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
 
     fun `web_post_playback_progress`(query: WebPostPlaybackProgressQuery, body: WebPostPlaybackProgressBody): ApiResponse<WebPostPlaybackProgressResponse> {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("playback").addPathSegment("progress")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
+    fun `web_post_playback_import_netflix`(query: WebPostPlaybackImportNetflixQuery, body: WebPostPlaybackImportNetflixBody): ApiResponse<WebPostPlaybackImportNetflixResponse> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("playback").addPathSegment("import-netflix")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
         return execute(url.build().toString(), "POST", json.encodeToString(body), null)
     }
@@ -706,6 +740,44 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         return executeStream(url.build().toString(), "GET", null, range)
     }
 
+    fun `web_get_cast_bridge_devices`(query: WebGetCastBridgeDevicesQuery): ApiResponse<WebGetCastBridgeDevicesResponse> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("cast-bridge").addPathSegment("devices")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "GET", null, null)
+    }
+
+    fun `web_get_cast_bridge_status`(query: WebGetCastBridgeStatusQuery): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("cast-bridge").addPathSegment("status")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        query.`deviceId`?.let { url.addQueryParameter("deviceId", it.toString()) }
+        return execute(url.build().toString(), "GET", null, null)
+    }
+
+    fun `web_post_cast_bridge_load`(query: WebPostCastBridgeLoadQuery, body: WebPostCastBridgeLoadBody): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("cast-bridge").addPathSegment("load")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
+    fun `web_post_cast_bridge_control`(query: WebPostCastBridgeControlQuery, body: WebPostCastBridgeControlBody): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("cast-bridge").addPathSegment("control")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
+    fun `web_get_recommendations`(query: WebGetRecommendationsQuery): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("recommendations")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        query.`metrics`?.let { url.addQueryParameter("metrics", it.toString()) }
+        return execute(url.build().toString(), "GET", null, null)
+    }
+
+    fun `web_post_recommendations`(query: WebPostRecommendationsQuery, body: WebPostRecommendationsBody): ApiResponse<WebPostRecommendationsResponse> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("recommendations")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
     fun `web_get_watchlist`(query: WebGetWatchlistQuery): ApiResponse<WebGetWatchlistResponse> {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("watchlist")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
@@ -764,9 +836,37 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         return execute(url.build().toString(), "DELETE", null, null)
     }
 
+    fun `mobile_get_auto_requests`(query: MobileGetAutoRequestsQuery): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("auto-requests")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "GET", null, null)
+    }
+
+    fun `mobile_post_auto_requests`(query: MobilePostAutoRequestsQuery, body: MobilePostAutoRequestsBody): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("auto-requests")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
+    fun `mobile_get_recommender`(query: MobileGetRecommenderQuery): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("recommender")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        query.`export`?.let { url.addQueryParameter("export", it.toString()) }
+        query.`limit`?.let { url.addQueryParameter("limit", it.toString()) }
+        return execute(url.build().toString(), "GET", null, null)
+    }
+
+    fun `mobile_post_recommender`(query: MobilePostRecommenderQuery, body: MobilePostRecommenderBody): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("recommender")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
     fun `mobile_get_home`(query: MobileGetHomeQuery): ApiResponse<HomeResponse> {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("home")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        query.`pageSize`?.let { url.addQueryParameter("pageSize", it.toString()) }
+        query.`cursor`?.let { url.addQueryParameter("cursor", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
 
@@ -1366,6 +1466,19 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
         query.`deviceId`.let { url.addQueryParameter("deviceId", it.toString()) }
         return executeStream(url.build().toString(), "GET", null, range)
+    }
+
+    fun `mobile_get_recommendations`(query: MobileGetRecommendationsQuery): ApiResponse<JsonElement> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("recommendations")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        query.`metrics`?.let { url.addQueryParameter("metrics", it.toString()) }
+        return execute(url.build().toString(), "GET", null, null)
+    }
+
+    fun `mobile_post_recommendations`(query: MobilePostRecommendationsQuery, body: MobilePostRecommendationsBody): ApiResponse<MobilePostRecommendationsResponse> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("recommendations")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
     }
 
     fun `mobile_get_watchlist`(query: MobileGetWatchlistQuery): ApiResponse<MobileGetWatchlistResponse> {

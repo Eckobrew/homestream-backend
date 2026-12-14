@@ -5,6 +5,14 @@ function describe(operation: Operation, native: boolean) {
   const headers = { 'X-Request-Id':{description:'Request correlation identifier',schema:{type:'string'}}, 'X-HomeStream-Profile':{schema:{type:'string'}}, 'X-HomeStream-Policy':{schema:{type:'string'}}, 'X-HomeStream-Kids':{schema:{type:'string'}} };
   const responses: Record<string,unknown> = { [operation.method === 'OPTIONS' ? '204' : '200']:{description:'Success',content,headers} };
   for (const [status, description] of Object.entries({400:'Invalid input',401:'Authentication required',403:'Policy denied or parent PIN required',404:'Resource not found',429:'Rate limit reached',500:'Internal failure',502:'Upstream rejected request',503:'Service unavailable or conversion capacity reached'})) responses[status] = {description,content:{'application/json':{schema:error}},headers:{...headers,...(['429','503'].includes(status) ? {'Retry-After':{schema:{type:'string'}}} : {})}};
+  if(operation.path==='recommender') {
+    if(operation.method==='POST') {
+      responses['202']={description:'Historical training queued in the worker',content,headers};
+      responses['409']={description:'Learning-only mode blocks live promotion',content:{'application/json':{schema:error}},headers};
+    } else if(operation.method==='GET') {
+      (responses['200'] as {content:Record<string,unknown>}).content['application/x-ndjson']={schema:{type:'string'}};
+    }
+  }
   if (operation.path === 'subtitles') (responses['200'] as {content:Record<string,unknown>}).content['text/vtt'] = {schema:{type:'string'}};
   if (['music/stream', 'stream/torrent', 'native/stream', 'parental-resource', 'youtube/stream-video', 'youtube/stream-local'].includes(operation.path)) {
     responses['206'] = {description:'Partial content',content,headers:{...headers,'Content-Range':{schema:{type:'string'}},'Accept-Ranges':{schema:{type:'string'}},'Content-Length':{schema:{type:'string'}}}};

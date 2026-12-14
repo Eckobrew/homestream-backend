@@ -12,9 +12,14 @@ data class ApiError(
 
 @Serializable
 data class MediaItem(
+    @SerialName("recommendation") val `recommendation`: MediaItemRecommendation? = null,
+    @SerialName("playbackAvailability") val `playbackAvailability`: MediaItemPlaybackAvailability? = null,
     @SerialName("id") val `id`: String,
     @SerialName("title") val `title`: String,
     @SerialName("originalTitle") val `originalTitle`: String? = null,
+    @SerialName("originalLanguage") val `originalLanguage`: String? = null,
+    @SerialName("originCountries") val `originCountries`: List<String>? = null,
+    @SerialName("keywords") val `keywords`: List<String>? = null,
     @SerialName("overview") val `overview`: String,
     @SerialName("type") val `type`: MediaType,
     @SerialName("posterUrl") val `posterUrl`: String,
@@ -63,6 +68,21 @@ data class MediaItem(
     @SerialName("torrentHash") val `torrentHash`: String? = null,
     @SerialName("downloadStreamUrl") val `downloadStreamUrl`: String? = null,
     @SerialName("mediaFiles") val `mediaFiles`: List<DownloadingTorrentFile>? = null
+)
+
+@Serializable
+data class MediaItemRecommendation(
+    @SerialName("id") val `id`: String,
+    @SerialName("rowId") val `rowId`: String,
+    @SerialName("artwork") val `artwork`: String? = null
+)
+
+@Serializable
+data class MediaItemPlaybackAvailability(
+    @SerialName("state") val `state`: String,
+    @SerialName("checkedAt") val `checkedAt`: Double? = null,
+    @SerialName("expiresAt") val `expiresAt`: Double? = null,
+    @SerialName("reason") val `reason`: String? = null
 )
 
 typealias MediaType = String
@@ -153,6 +173,10 @@ data class MediaRowSection(
 
 @Serializable
 data class HomeResponse(
+    @SerialName("feedId") val `feedId`: String? = null,
+    @SerialName("nextCursor") val `nextCursor`: String? = null,
+    @SerialName("recommendationsPending") val `recommendationsPending`: Boolean? = null,
+    @SerialName("heroItems") val `heroItems`: List<MediaItem>? = null,
     @SerialName("hero") val `hero`: MediaItem? = null,
     @SerialName("sections") val `sections`: List<MediaRowSection>,
     @SerialName("requestSections") val `requestSections`: List<MediaRowSection>? = null,
@@ -234,6 +258,7 @@ data class PlaybackResponse(
 
 @Serializable
 data class PublicConfig(
+    @SerialName("youtubeEnabled") val `youtubeEnabled`: Boolean? = null,
     @SerialName("appName") val `appName`: String,
     @SerialName("isConfigured") val `isConfigured`: Boolean,
     @SerialName("mediaEngine") val `mediaEngine`: String? = null,
@@ -248,6 +273,7 @@ data class PublicConfig(
 
 @Serializable
 data class Capabilities(
+    @SerialName("youtubeEnabled") val `youtubeEnabled`: Boolean? = null,
     @SerialName("apiVersion") val `apiVersion`: Double,
     @SerialName("appName") val `appName`: String,
     @SerialName("cast") val `cast`: Boolean,
@@ -411,6 +437,7 @@ data class IntegrationSummary(
     @SerialName("url") val `url`: String,
     @SerialName("configured") val `configured`: Boolean,
     @SerialName("credentialSet") val `credentialSet`: Boolean,
+    @SerialName("enabled") val `enabled`: Boolean? = null,
     @SerialName("username") val `username`: String? = null,
     @SerialName("qualityProfileId") val `qualityProfileId`: Double? = null,
     @SerialName("qualityProfiles") val `qualityProfiles`: List<IntegrationSummaryQualityProfilesItem>? = null,
@@ -426,9 +453,15 @@ data class IntegrationSummaryQualityProfilesItem(
 @Serializable
 data class IntegrationsResponse(
     @SerialName("integrations") val `integrations`: List<IntegrationSummary>,
+    @SerialName("features") val `features`: IntegrationsResponseFeatures? = null,
     @SerialName("downloadsPath") val `downloadsPath`: String,
     @SerialName("booksPath") val `booksPath`: String? = null,
     @SerialName("musicPath") val `musicPath`: String? = null
+)
+
+@Serializable
+data class IntegrationsResponseFeatures(
+    @SerialName("youtubeEnabled") val `youtubeEnabled`: Boolean
 )
 
 @Serializable
@@ -571,6 +604,46 @@ data class WebPostAuthResponse(
 )
 
 @Serializable
+data class WebGetAutoRequestsQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class WebPostAutoRequestsQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class WebPostAutoRequestsBody(
+    @SerialName("action") val `action`: String,
+    @SerialName("settings") val `settings`: JsonElement? = null,
+    @SerialName("mediaKey") val `mediaKey`: String? = null
+)
+
+@Serializable
+data class WebGetRecommenderQuery(
+    @SerialName("userId") val `userId`: String? = null,
+    @SerialName("export") val `export`: String? = null,
+    @SerialName("limit") val `limit`: String? = null
+)
+
+@Serializable
+data class WebPostRecommenderQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class WebPostRecommenderBody(
+    @SerialName("action") val `action`: String,
+    @SerialName("profileId") val `profileId`: String? = null,
+    @SerialName("stage") val `stage`: String? = null,
+    @SerialName("blendWeight") val `blendWeight`: Double? = null,
+    @SerialName("checkpointId") val `checkpointId`: String? = null,
+    @SerialName("note") val `note`: String? = null,
+    @SerialName("limit") val `limit`: Long? = null
+)
+
+@Serializable
 data class WebGetConfigQuery(
     @SerialName("userId") val `userId`: String? = null
 )
@@ -596,6 +669,7 @@ data class WebPostConfigBody(
     @SerialName("sonarrUrl") val `sonarrUrl`: String? = null,
     @SerialName("sonarrApiKey") val `sonarrApiKey`: String? = null,
     @SerialName("tmdbApiKey") val `tmdbApiKey`: String? = null,
+    @SerialName("traktClientId") val `traktClientId`: String? = null,
     @SerialName("url") val `url`: String? = null,
     @SerialName("apiKey") val `apiKey`: String? = null,
     @SerialName("userId") val `userId`: String? = null,
@@ -614,7 +688,9 @@ data class WebPostConfigResponse(
 
 @Serializable
 data class WebGetHomeQuery(
-    @SerialName("userId") val `userId`: String? = null
+    @SerialName("userId") val `userId`: String? = null,
+    @SerialName("pageSize") val `pageSize`: String? = null,
+    @SerialName("cursor") val `cursor`: String? = null
 )
 
 @Serializable
@@ -944,13 +1020,59 @@ data class WebPostPlaybackProgressBody(
     @SerialName("isStopped") val `isStopped`: Boolean? = null,
     @SerialName("isStarted") val `isStarted`: Boolean? = null,
     @SerialName("action") val `action`: String? = null,
-    @SerialName("recordedAt") val `recordedAt`: Long? = null
+    @SerialName("recordedAt") val `recordedAt`: Long? = null,
+    @SerialName("sessionId") val `sessionId`: String? = null,
+    @SerialName("recommendation") val `recommendation`: WebPostPlaybackProgressBodyRecommendation? = null
+)
+
+@Serializable
+data class WebPostPlaybackProgressBodyRecommendation(
+    @SerialName("id") val `id`: String,
+    @SerialName("rowId") val `rowId`: String,
+    @SerialName("artwork") val `artwork`: String? = null
 )
 
 @Serializable
 data class WebPostPlaybackProgressResponse(
     @SerialName("success") val `success`: Boolean? = null,
     @SerialName("message") val `message`: String? = null
+)
+
+@Serializable
+data class WebPostPlaybackImportNetflixQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class WebPostPlaybackImportNetflixBody(
+    @SerialName("csv") val `csv`: String,
+    @SerialName("userId") val `userId`: String? = null,
+    @SerialName("dryRun") val `dryRun`: Boolean? = null,
+    @SerialName("continueWatchingLimit") val `continueWatchingLimit`: String? = null
+)
+
+@Serializable
+data class WebPostPlaybackImportNetflixResponse(
+    @SerialName("success") val `success`: Boolean? = null,
+    @SerialName("totalRows") val `totalRows`: Long? = null,
+    @SerialName("parsedEntries") val `parsedEntries`: Long? = null,
+    @SerialName("matched") val `matched`: Long? = null,
+    @SerialName("imported") val `imported`: Long? = null,
+    @SerialName("skippedStale") val `skippedStale`: Long? = null,
+    @SerialName("dryRun") val `dryRun`: Boolean? = null,
+    @SerialName("matches") val `matches`: List<JsonElement>? = null,
+    @SerialName("unmatched") val `unmatched`: List<JsonElement>? = null,
+    @SerialName("stored") val `stored`: Long? = null,
+    @SerialName("resolvedEntries") val `resolvedEntries`: Long? = null,
+    @SerialName("resolvedTitles") val `resolvedTitles`: Long? = null,
+    @SerialName("distinctTitles") val `distinctTitles`: Long? = null,
+    @SerialName("blankRows") val `blankRows`: Long? = null,
+    @SerialName("unresolvedTitles") val `unresolvedTitles`: List<String>? = null,
+    @SerialName("unresolved") val `unresolved`: List<JsonElement>? = null,
+    @SerialName("moviesMarked") val `moviesMarked`: Long? = null,
+    @SerialName("episodesMarked") val `episodesMarked`: Long? = null,
+    @SerialName("continueWatchingAdded") val `continueWatchingAdded`: Long? = null,
+    @SerialName("continueWatchingSeries") val `continueWatchingSeries`: List<String>? = null
 )
 
 @Serializable
@@ -1473,6 +1595,7 @@ data class WebPostIntegrationsQuery(
 data class WebPostIntegrationsBody(
     @SerialName("integration") val `integration`: String,
     @SerialName("action") val `action`: String,
+    @SerialName("enabled") val `enabled`: Boolean? = null,
     @SerialName("url") val `url`: String? = null,
     @SerialName("secret") val `secret`: String? = null,
     @SerialName("username") val `username`: String? = null,
@@ -1823,6 +1946,93 @@ data class WebGetSessionsCommandsQuery(
 )
 
 @Serializable
+data class WebGetCastBridgeDevicesQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class WebGetCastBridgeDevicesResponse(
+    @SerialName("devices") val `devices`: List<JsonElement>? = null
+)
+
+@Serializable
+data class WebGetCastBridgeStatusQuery(
+    @SerialName("userId") val `userId`: String? = null,
+    @SerialName("deviceId") val `deviceId`: String? = null
+)
+
+@Serializable
+data class WebPostCastBridgeLoadQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class WebPostCastBridgeLoadBody(
+    @SerialName("deviceId") val `deviceId`: String,
+    @SerialName("mediaUrl") val `mediaUrl`: String,
+    @SerialName("contentType") val `contentType`: String? = null,
+    @SerialName("title") val `title`: String? = null,
+    @SerialName("subtitle") val `subtitle`: String? = null,
+    @SerialName("artworkUrl") val `artworkUrl`: String? = null,
+    @SerialName("startPositionSeconds") val `startPositionSeconds`: Double? = null
+)
+
+@Serializable
+data class WebPostCastBridgeControlQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class WebPostCastBridgeControlBody(
+    @SerialName("deviceId") val `deviceId`: String,
+    @SerialName("action") val `action`: String,
+    @SerialName("positionSeconds") val `positionSeconds`: Double? = null,
+    @SerialName("volume") val `volume`: Double? = null,
+    @SerialName("muted") val `muted`: Boolean? = null
+)
+
+@Serializable
+data class WebGetRecommendationsQuery(
+    @SerialName("userId") val `userId`: String? = null,
+    @SerialName("metrics") val `metrics`: String? = null
+)
+
+@Serializable
+data class WebPostRecommendationsQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class WebPostRecommendationsBody(
+    @SerialName("action") val `action`: String,
+    @SerialName("item") val `item`: WebPostRecommendationsBodyItem? = null,
+    @SerialName("rating") val `rating`: Long? = null,
+    @SerialName("onboarding") val `onboarding`: Boolean? = null,
+    @SerialName("items") val `items`: List<WebPostRecommendationsBodyItemsItem>? = null,
+    @SerialName("events") val `events`: List<JsonElement>? = null
+)
+
+@Serializable
+data class WebPostRecommendationsBodyItem(
+    @SerialName("id") val `id`: String? = null,
+    @SerialName("title") val `title`: String? = null,
+    @SerialName("type") val `type`: String? = null
+)
+
+@Serializable
+data class WebPostRecommendationsBodyItemsItem(
+    @SerialName("id") val `id`: String? = null,
+    @SerialName("title") val `title`: String? = null,
+    @SerialName("type") val `type`: String? = null
+)
+
+@Serializable
+data class WebPostRecommendationsResponse(
+    @SerialName("success") val `success`: Boolean? = null,
+    @SerialName("message") val `message`: String? = null
+)
+
+@Serializable
 data class WebGetWatchlistQuery(
     @SerialName("userId") val `userId`: String? = null
 )
@@ -1957,8 +2167,50 @@ data class WebDeleteCollectionsResponse(
 )
 
 @Serializable
-data class MobileGetHomeQuery(
+data class MobileGetAutoRequestsQuery(
     @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class MobilePostAutoRequestsQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class MobilePostAutoRequestsBody(
+    @SerialName("action") val `action`: String,
+    @SerialName("settings") val `settings`: JsonElement? = null,
+    @SerialName("mediaKey") val `mediaKey`: String? = null
+)
+
+@Serializable
+data class MobileGetRecommenderQuery(
+    @SerialName("userId") val `userId`: String? = null,
+    @SerialName("export") val `export`: String? = null,
+    @SerialName("limit") val `limit`: String? = null
+)
+
+@Serializable
+data class MobilePostRecommenderQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class MobilePostRecommenderBody(
+    @SerialName("action") val `action`: String,
+    @SerialName("profileId") val `profileId`: String? = null,
+    @SerialName("stage") val `stage`: String? = null,
+    @SerialName("blendWeight") val `blendWeight`: Double? = null,
+    @SerialName("checkpointId") val `checkpointId`: String? = null,
+    @SerialName("note") val `note`: String? = null,
+    @SerialName("limit") val `limit`: Long? = null
+)
+
+@Serializable
+data class MobileGetHomeQuery(
+    @SerialName("userId") val `userId`: String? = null,
+    @SerialName("pageSize") val `pageSize`: String? = null,
+    @SerialName("cursor") val `cursor`: String? = null
 )
 
 @Serializable
@@ -2692,6 +2944,7 @@ data class MobilePostIntegrationsQuery(
 data class MobilePostIntegrationsBody(
     @SerialName("integration") val `integration`: String,
     @SerialName("action") val `action`: String,
+    @SerialName("enabled") val `enabled`: Boolean? = null,
     @SerialName("url") val `url`: String? = null,
     @SerialName("secret") val `secret`: String? = null,
     @SerialName("username") val `username`: String? = null,
@@ -3039,6 +3292,47 @@ data class MobilePostSessionsCommandResponse(
 data class MobileGetSessionsCommandsQuery(
     @SerialName("userId") val `userId`: String? = null,
     @SerialName("deviceId") val `deviceId`: String
+)
+
+@Serializable
+data class MobileGetRecommendationsQuery(
+    @SerialName("userId") val `userId`: String? = null,
+    @SerialName("metrics") val `metrics`: String? = null
+)
+
+@Serializable
+data class MobilePostRecommendationsQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class MobilePostRecommendationsBody(
+    @SerialName("action") val `action`: String,
+    @SerialName("item") val `item`: MobilePostRecommendationsBodyItem? = null,
+    @SerialName("rating") val `rating`: Long? = null,
+    @SerialName("onboarding") val `onboarding`: Boolean? = null,
+    @SerialName("items") val `items`: List<MobilePostRecommendationsBodyItemsItem>? = null,
+    @SerialName("events") val `events`: List<JsonElement>? = null
+)
+
+@Serializable
+data class MobilePostRecommendationsBodyItem(
+    @SerialName("id") val `id`: String? = null,
+    @SerialName("title") val `title`: String? = null,
+    @SerialName("type") val `type`: String? = null
+)
+
+@Serializable
+data class MobilePostRecommendationsBodyItemsItem(
+    @SerialName("id") val `id`: String? = null,
+    @SerialName("title") val `title`: String? = null,
+    @SerialName("type") val `type`: String? = null
+)
+
+@Serializable
+data class MobilePostRecommendationsResponse(
+    @SerialName("success") val `success`: Boolean? = null,
+    @SerialName("message") val `message`: String? = null
 )
 
 @Serializable
@@ -3480,7 +3774,16 @@ data class MobilePostProgressBody(
     @SerialName("isStopped") val `isStopped`: Boolean? = null,
     @SerialName("isStarted") val `isStarted`: Boolean? = null,
     @SerialName("action") val `action`: String? = null,
-    @SerialName("recordedAt") val `recordedAt`: Long? = null
+    @SerialName("recordedAt") val `recordedAt`: Long? = null,
+    @SerialName("sessionId") val `sessionId`: String? = null,
+    @SerialName("recommendation") val `recommendation`: MobilePostProgressBodyRecommendation? = null
+)
+
+@Serializable
+data class MobilePostProgressBodyRecommendation(
+    @SerialName("id") val `id`: String,
+    @SerialName("rowId") val `rowId`: String,
+    @SerialName("artwork") val `artwork`: String? = null
 )
 
 @Serializable
