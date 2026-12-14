@@ -113,3 +113,13 @@ test('application cachePolicy retains private/short-max-age responses up to 7d w
   await providerJson(appOpts('no-store-res','no-store'));
   assert.equal(calls,4);
 });
+
+test('credential whitespace shares a budget and application retention cannot override TMDB HTTP restrictions',async()=>{
+  let calls=0;
+  const load=async()=>{calls++;return Response.json({ok:true},{headers:{'Cache-Control':'private,max-age=0'}});};
+  await providerJson(options(' whitespace-key ',load,{resource:'restricted',cachePolicy:'application'}));
+  await providerJson(options('whitespace-key',load,{resource:'restricted',cachePolicy:'application'}));
+  assert.equal(calls,2);
+  assert.equal(providerBudget('tmdb','whitespace-key').used,2);
+  assert.equal(providerBudget('tmdb',' whitespace-key ').used,2);
+});

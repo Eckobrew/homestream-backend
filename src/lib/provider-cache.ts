@@ -88,7 +88,7 @@ async function request<T>(options: ProviderRequest, identity: string, key: strin
       if(response.ok) value=await response.json() as T;
       else await response.body?.cancel();
       // Failed lookups are briefly cached to prevent mount/retry storms, never mistaken for metadata.
-      const appPolicy = options.cachePolicy === 'application';
+      const appPolicy = options.cachePolicy === 'application' && (options.provider==='wikidata'||options.provider==='mdblist');
       const maxTtl = appPolicy ? 7 * 86400000 : 86400000;
       let ttl=response.ok ? Math.min(options.ttlMs,maxTtl) : 30000;
       if (!appPolicy) {
@@ -117,7 +117,7 @@ async function request<T>(options: ProviderRequest, identity: string, key: strin
 }
 /** Credentials/resources are hashed before storage; leases and budgets are shared across worker/API processes. */
 export async function providerJson<T>(options: ProviderRequest): Promise<T|null> {
-  const identity=hash(`${options.provider}:${options.credential}`), key=hash(`${identity}:${options.resource}`);
+  const identity=hash(`${options.provider}:${options.credential.trim()}`), key=hash(`${identity}:${options.resource}`);
   const localKey=`${dataDirectory()}:${key}`;
   const current=inflight.get(localKey); if(current) return current as Promise<T|null>;
   const started=performance.now();
@@ -127,7 +127,7 @@ export async function providerJson<T>(options: ProviderRequest): Promise<T|null>
   try { const value=await task;observeRecommendation(`provider:${options.provider}`,wasCached?'cache-hit':value===null?'unavailable':'cache-miss',performance.now()-started);return value; } finally { if(inflight.get(localKey)===task) inflight.delete(localKey); }
 }
 export function providerBudget(provider: Provider, credential: string) {
-  const rules=policy(provider), identity=hash(`${provider}:${credential}`), bucket=`day:${new Date(Date.now()).toISOString().slice(0,10)}`;
+  const rules=policy(provider), identity=hash(`${provider}:${credential.trim()}`), bucket=`day:${new Date(Date.now()).toISOString().slice(0,10)}`;
   const used=(database().prepare('SELECT used FROM provider_usage WHERE identity=? AND bucket=?').get(identity,bucket) as {used:number}|undefined)?.used || 0;
   return {budget:rules.daily,used,remaining:Math.max(0,rules.daily-used),interactiveReserve:rules.reserve};
 }
