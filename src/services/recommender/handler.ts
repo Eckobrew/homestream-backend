@@ -7,6 +7,7 @@ import { isLocallyPairedDeviceToken } from '@/lib/devices';
 import { isKids } from '@/lib/parental-store';
 import { isRequestLocalOrTailscale } from '@/lib/network';
 import { standaloneRecommender, type ModelStage } from '@/recommender/engine';
+import { rankingReportStatus } from '@/recommender/ranking-evaluation-store';
 
 const json = (data: unknown, status = 200) => HttpResponse.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 
@@ -30,6 +31,12 @@ async function handleGET(request: HttpRequest) {
   if (denied) return denied;
 
   const exportFmt = request.nextUrl.searchParams.get('export');
+  if (exportFmt === 'ranking-report') {
+    const { report } = rankingReportStatus();
+    if (!report) return json({ error: 'Ranking evaluation is collecting snapshots; no report published yet' }, 409);
+    return HttpResponse.json(report, { headers: { 'Cache-Control': 'no-store',
+      'Content-Disposition': 'attachment; filename="homestream-ranking-report.json"' } });
+  }
   if (exportFmt === 'jsonl') {
     const limit = Number(request.nextUrl.searchParams.get('limit') || 5000);
     const body = standaloneRecommender.exportDatasetJsonl(limit);

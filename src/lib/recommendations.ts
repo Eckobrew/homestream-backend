@@ -536,7 +536,8 @@ export class SmartRecommendationEngine {
       evidence: row.purpose === 'personal' ? fusion.scores : undefined,
       items: this.rankAndMix(row.items, preferredGenres, ctx, `${userId}:${row.id}`, 2000, true, isKidsMode),
     }));
-    const sections = selectRecommendationRows(eligibleRows, preferredGenres, userId || '', { signals, support }).map(row => ({ ...row,
+    const rankingAt = Date.now();
+    const sections = selectRecommendationRows(eligibleRows, preferredGenres, userId || '', { now: rankingAt, signals, support }).map(row => ({ ...row,
       items: row.items.map(item => ({ ...item, playbackAvailability: cachedPlaybackAvailability(item) })),
     }));
     if(isKidsMode){
@@ -560,6 +561,7 @@ export class SmartRecommendationEngine {
       watchedItems: ctx.watchedItems,
       libraryItems: ctx.libraryItems,
       isKids: isKidsMode,
+      rankingReplay: { rows: eligibleRows, genres: preferredGenres, at: rankingAt, profileKey: userId || '' },
     });
   }
 

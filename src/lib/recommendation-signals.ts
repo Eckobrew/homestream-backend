@@ -1,4 +1,5 @@
 import { recordSourceOutcome, resetSourceLearning } from './recommendation-source-learning';
+import { recordRankingOutcome } from '@/recommender/ranking-evaluation-store';
 import { resetOnlineRanker } from './recommendation-online-ranker';
 import { standaloneRecommender } from '@/recommender/engine';
 import { randomUUID } from 'node:crypto';
@@ -196,7 +197,7 @@ export function canonicalPlayableId(id: string): string {
   const file = db.prepare('SELECT episode_id,item_id FROM native_media_files WHERE id=?').get(id) as {episode_id?:string;item_id:string} | undefined;
   return file?.episode_id || file?.item_id || id;
 }
-interface PlaybackSession { session_id: string; playable_id: string; content_key: string; recommendation_id: string; row_id: string; artwork: string; last_at: number; last_position: number; watch_seconds: number; play_counted: number; completed: number; stopped: number; }
+interface PlaybackSession { session_id: string; playable_id: string; content_key: string; recommendation_id: string; row_id: string; artwork: string; started_at: number; last_at: number; last_position: number; watch_seconds: number; play_counted: number; completed: number; stopped: number; }
 function playbackSession(profile: string, item: MediaItem, at: number, observation: PlaybackObservation): PlaybackSession {
   const db = learningDatabase(), playable = canonicalPlayableId(observation.playableId || item.id);
   let id = observation.sessionId;
@@ -244,7 +245,10 @@ export function recordLearningProgress(profile: string, item: MediaItem, positio
   }
   db.prepare('UPDATE recommendation_playback_sessions SET last_position=?,last_at=?,watch_seconds=watch_seconds+?,stopped=? WHERE profile_id=? AND session_id=?')
     .run(positionSeconds, recordedAt, seconds, Number(Boolean(observation.isStopped)), profile, session.session_id);
-  if (session.watch_seconds < 120 && session.watch_seconds + seconds >= 120) bumpLearningRevision(profile);
+  if (session.watch_seconds < 120 && session.watch_seconds + seconds >= 120) {
+    bumpLearningRevision(profile);
+    try { recordRankingOutcome(profile, session.session_id, contentKey(item), session.started_at, recordedAt); } catch { /* Diagnostics cannot interrupt playback. */ }
+  }
   const watched = db.prepare('SELECT SUM(watch_seconds) AS seconds FROM recommendation_playback_sessions WHERE profile_id=? AND playable_id=?')
     .get(profile, session.playable_id) as { seconds: number };
   if (seconds > 0 && durationSeconds > 0 && positionSeconds >= durationSeconds * 0.9 && watched.seconds >= durationSeconds * 0.8 && !session.completed) {

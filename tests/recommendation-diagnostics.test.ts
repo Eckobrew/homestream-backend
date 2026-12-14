@@ -7,6 +7,7 @@ import { createApp } from '@/app';
 import { createSession } from '@/lib/session';
 import { closeStateDatabases, stateDatabase, writeState } from '@/state/database';
 import { observeRecommendation, recommendationDiagnostics, workerHeartbeat } from '@/lib/recommendation-observability';
+import { refreshRankingReport } from '@/recommender/ranking-evaluation-store';
 
 test('recommendationDiagnostics reports MiniLM shadow runs, offline evaluation, worker heartbeat, provider budgets and timings', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'homestream-diag-'));
@@ -111,6 +112,19 @@ test('recommendations metrics endpoint requires admin access and blocks kids pro
 
     const mobileUserRes = await app.inject({ method: 'GET', url: '/api/mobile/v1/recommendations?metrics=true&userId=user-p', headers: { authorization: `Bearer ${userMobile}` } });
     assert.equal(mobileUserRes.statusCode, 403);
+
+    refreshRankingReport(Date.now(), true);
+    const rankingReport = await app.inject({ method: 'GET', url: '/api/v1/recommender?export=ranking-report&userId=admin-p', headers: { cookie: `homeflix_session=${adminWeb}` } });
+    assert.equal(rankingReport.statusCode, 200);
+    assert.equal(rankingReport.json().scope, 'end-to-end-ranking');
+    assert.equal(rankingReport.json().passed, false);
+    assert.match(String(rankingReport.headers['content-disposition']), /ranking-report.json/);
+    const mobileRanking = await app.inject({ method: 'GET', url: '/api/mobile/v1/recommender?export=ranking-report&userId=admin-p', headers: { authorization: `Bearer ${adminMobile}` } });
+    assert.equal(mobileRanking.statusCode, 200);
+    for (const [userId, session] of [['user-p', userWeb], ['kids-p', adminWeb]]) {
+      const forbidden = await app.inject({ method: 'GET', url: `/api/v1/recommender?export=ranking-report&userId=${userId}`, headers: { cookie: `homeflix_session=${session}` } });
+      assert.equal(forbidden.statusCode, 403);
+    }
   } finally {
     await app.close();
     closeStateDatabases();

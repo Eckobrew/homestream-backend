@@ -26,7 +26,8 @@
     "lint": "eslint .",
     "storage:backup": "node --env-file-if-exists=.env dist/backup-state.js",
     "contract:kotlin": "bash scripts/generate-kotlin.sh",
-    "contract:test": "node scripts/compare-contract-test.mjs"
+    "contract:test": "node scripts/compare-contract-test.mjs",
+    "recommendations:evaluate": "node dist/ranking-evaluate.js"
   },
   "dependencies": {
     "@types/torrent-stream": "^0.0.9",

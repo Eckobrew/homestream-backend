@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
 import { historicalSignals, historicalTitles } from './training-data';
+import { rerankLearnedRow } from './ranking';
+import { makeRankingSnapshot } from './ranking-evaluation';
+import { needsRankingSnapshot, saveRankingSnapshot } from './ranking-evaluation-store';
+import type { RecommendationRow } from '@/lib/recommendation-rows';
+import { SEMANTIC_ENCODER_VERSION } from '@/lib/semantic-model';
+import { semanticShadowScores } from '@/lib/recommendation-semantic';
 import { recordOnlineOutcome } from '@/lib/recommendation-online-ranker';
 import { randomUUID } from 'node:crypto';
 import { claimTrainingLock, releaseTrainingLock, ownsTrainingLock, enqueueObservation, exposure, observationDatabase, queueWarmStart } from './observations';
@@ -67,16 +73,6 @@ import {
 const NEGATIVE_SETTLE_MS = 15 * 60_000;
 const MAX_NEG_PER_POS_RATIO = 4;
 
-function rowEligibleForRerank(rowId: string): boolean {
-  return (
-    rowId === 'recommended-for-you' ||
-    rowId === 'recommended-movies' ||
-    rowId === 'recommended-tv-shows' ||
-    rowId.startsWith('recommended-genre-') ||
-    rowId.startsWith('recommended-narrow-')
-  );
-}
-
 /**
  * Called at the end of recommendation feed generation:
  * 1) Indexes seen titles into local `recommender_catalog`
@@ -96,6 +92,7 @@ export function indexAndScoreFeedV2(
     libraryItems?: MediaItem[];
     isKids?: boolean;
     evaluateLocal?:boolean;
+    rankingReplay?: { rows: RecommendationRow[]; genres: string[]; at: number; profileKey: string };
   },
 ): MediaRowSection[] {
   const started = performance.now();
@@ -147,6 +144,8 @@ export function indexAndScoreFeedV2(
     const applyLiveOrder = stageCfg.stage !== 'shadow' && promotionGate(pid).eligible;
     const blendW = stageCfg.stage === 'live' ? 1.0 : stageCfg.blendWeight;
     const outputRows: MediaRowSection[] = [];
+    const frozenLearnedScores = new Map<string, Map<string, number>>();
+    const scoringStarted = performance.now();
     const externalKeys = new Set<string>();
 
     db.exec('SAVEPOINT rec_v2_candidates');
@@ -203,6 +202,7 @@ export function indexAndScoreFeedV2(
         });
 
         const byV2 = [...scored].sort((a, b) => b.v2Prob - a.v2Prob || a.baselineRank - b.baselineRank);
+        frozenLearnedScores.set(row.id, new Map(scored.map(entry => [entry.key, entry.v2Prob])));
         const v2RankMap = new Map(byV2.map((e, i) => [e.key, i + 1]));
 
         for (const entry of scored) {
@@ -226,25 +226,32 @@ export function indexAndScoreFeedV2(
           );
         }
 
-        if (applyLiveOrder && rowEligibleForRerank(row.id) && scored.length > 2) {
-          const total = scored.length;
-          const reranked = [...scored].sort((a, b) => {
-            const aBaseScore = 1 - (a.baselineRank - 1) / total;
-            const bBaseScore = 1 - (b.baselineRank - 1) / total;
-            const aBlend = (1 - blendW) * aBaseScore + blendW * a.v2Prob;
-            const bBlend = (1 - blendW) * bBaseScore + blendW * b.v2Prob;
-            return bBlend - aBlend || a.baselineRank - b.baselineRank;
-          });
-          outputRows.push({ ...row, items: reranked.map(r => r.item) });
-        } else {
-          outputRows.push({ ...row, items: scored.map(entry => entry.item) });
-        }
+        const attributedRow = { ...row, items: scored.map(entry => entry.item) };
+        outputRows.push(applyLiveOrder ? rerankLearnedRow(attributedRow, frozenLearnedScores.get(row.id)!, candidateKey, blendW) : attributedRow);
       }
       db.exec('RELEASE rec_v2_candidates');
     } catch (err) {
       db.exec('ROLLBACK TO rec_v2_candidates; RELEASE rec_v2_candidates');
       throw err;
     }
+
+    // Evaluation records are independent of training and never replace a prepared feed.
+    try {
+      const replay = params.rankingReplay;
+      if (replay && !applyLiveOrder && needsRankingSnapshot(pid, replay.at)) {
+        // Include eligible but unselected candidates so new row choices can be evaluated honestly.
+        const allKeys = new Set(replay.rows.flatMap(row => row.items.map(contentKey)));
+        const allowedKeys = new Set([...allKeys].filter(key => !kids || catalogAllowedForProfile(key, pid)));
+        // selectRecommendationRows uses the request profile key for deterministic daily tie-breaking.
+        // Persist that key separately from the history owner used for outcome attribution.
+        const snapshot = makeRankingSnapshot({ id: feedId, profileId: pid, isKids: kids, createdAt: replay.at,
+          model: SEMANTIC_ENCODER_VERSION, learnedModel: `${MODEL_SCHEMA_VERSION}:${model.updates}:${model.updatedAt}`,
+          profileKey: replay.profileKey, rows: replay.rows, genres: replay.genres, signals: params.signals, metadataSupport: params.metadataSupport,
+          semanticSupport: new Map([...semanticShadowScores(profileId)].map(([key, value]) => [key, value / 2])),
+          learnedScores: frozenLearnedScores, allowedKeys, servingRows: rows, modelScoreMs: performance.now() - scoringStarted });
+        saveRankingSnapshot(snapshot);
+      }
+    } catch { observeRecommendation('ranking-snapshot', 'failed', 0); }
 
     if(params.evaluateLocal!==false){
     // 3. Evaluate standalone Two-Tower local retrieval + zero-storage built-in text encoder shadow vs MiniLM

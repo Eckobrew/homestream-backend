@@ -1,4 +1,5 @@
 import { observationDatabase } from './observations';
+import { resetRankingEvaluation } from './ranking-evaluation-store';
 import { randomUUID } from 'node:crypto';
 import { readState, stateDatabase } from '@/state/database';
 import { HOUSEHOLD_PRIOR_ID, KIDS_PRIOR_ID } from '@/lib/recommendation-online-ranker';
@@ -564,6 +565,7 @@ export function exportTrainingDatasetJsonl(limit=5000):string {
 export function resetProfileV2(profileId: string): void {
   const db = ensureRegistryTables();
   const pid = (profileId || 'default').trim() || 'default';
+  resetRankingEvaluation(pid);
   db.prepare('DELETE FROM recommender_models_v2 WHERE profile_id=?').run(pid);
   db.prepare('DELETE FROM recommender_candidates_v2 WHERE profile_id=?').run(pid);
   db.prepare('DELETE FROM recommender_replay WHERE profile_id=?').run(pid);

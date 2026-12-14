@@ -26,7 +26,7 @@ function add(path: string, method: string, response: Schema, query: Record<strin
 add('auth','GET',object({requiresAuth:boolean,isAuthenticated:boolean,isLocalOrTailscale:boolean,canManageIntegrations:boolean,users:list(profile)}),{action:{type:'string',enum:['users']}},undefined,{public:true});
 add('auto-requests','GET',object());
 add('auto-requests','POST',object(),{},object({action:text,settings:object(),mediaKey:text},['action']));
-add('recommender','GET',object(),{export:{type:'string',enum:['jsonl']},limit:natural});
+add('recommender','GET',object(),{export:{type:'string',enum:['jsonl','ranking-report']},limit:natural});
 add('recommender','POST',object(),{},object({action:text,profileId:id,stage:{type:'string',enum:['shadow','blended','live']},blendWeight:{type:'number',minimum:0.05,maximum:1},checkpointId:text,note:text,limit:integer},['action']));
 add('auth','POST',success,{},login,{public:true});
 add('config','GET',object(),{},undefined,{responseModel:'PublicConfig'});

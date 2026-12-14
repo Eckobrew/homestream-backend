@@ -4,6 +4,7 @@ import { runAutoRequestCycle } from './lib/auto-requests';
 import { warmEnrichmentStep } from './lib/recommendation-enrichment';
 import { processPendingOnlineNegatives } from './lib/recommendation-online-ranker';
 import { standaloneRecommender } from './recommender/engine';
+import { refreshRankingReport } from './recommender/ranking-evaluation-store';
 import { warmSemanticStep } from './lib/recommendation-semantic';
 import { claimFeedBuild, finishFeedBuild, renewFeedBuild } from './lib/recommendation-jobs';
 import { buildHome } from './services/home/handler';
@@ -12,6 +13,7 @@ import { pruneProviderCache } from './lib/provider-cache';
 import { closeStateDatabases } from './state/database';
 process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND = '1';
 let lastTrainingSchedule=0;
+let lastRankingEvaluation=0;
 let lastHeartbeat=0;
 let lastCleanup = 0;
 let lastAutoRequest = 0;
@@ -28,6 +30,10 @@ while (!stopping) {
     if(Date.now()-lastTrainingSchedule>10*60000){standaloneRecommender.scheduleProfileTraining();lastTrainingSchedule=Date.now();}
     const job = claimFeedBuild();
     if (!job) {
+      if (Date.now() - lastRankingEvaluation > 60000) {
+        lastRankingEvaluation = Date.now();
+        try { refreshRankingReport(); } catch { observeRecommendation('ranking-evaluation', 'failed', 0); }
+      }
       standaloneRecommender.processObservations(25);
       if (standaloneRecommender.processTrainingJob()) continue;
       let warmed = !stopping ? await warmSemanticStep(8) : 0;

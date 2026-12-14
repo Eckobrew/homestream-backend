@@ -87,6 +87,8 @@ export async function warmSemanticStep(limit=8,encoderOverride?:TextEncoder):Pro
   } catch {if(!encoderOverride && loaded)await loaded.then(e=>e.close()).catch(()=>{});if(!encoderOverride)loaded=undefined;return 0;}
 }
 export async function semanticSupport(items:MediaItem[],signals:RecommendationSignals,profile:string):Promise<Map<string,number>>{
+  // Failed/disabled builds must not reuse another build's shadow scores in training or replay.
+  lastShadowScores.set(profile,new Map());
   const directory=process.env.SEMANTIC_MODEL_DIR;
   if(!directory || process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND!=='1')return new Map();
   const started=performance.now();

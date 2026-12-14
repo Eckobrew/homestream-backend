@@ -4,6 +4,7 @@ import {getServerConfig} from './config';
 import {providerBudget,type Provider} from './provider-cache';
 import {onlineRankerDiagnostics} from './recommendation-online-ranker';
 import {standaloneRecommender} from '@/recommender/engine';
+import {rankingReportStatus} from '@/recommender/ranking-evaluation-store';
 const ready=new WeakSet<ReturnType<typeof stateDatabase>>();
 function database(){const db=stateDatabase();if(!ready.has(db)){db.exec(`CREATE TABLE IF NOT EXISTS recommendation_runtime_metrics (
  day TEXT NOT NULL,kind TEXT NOT NULL,outcome TEXT NOT NULL,n INTEGER NOT NULL,total_ms REAL NOT NULL,max_ms REAL NOT NULL,first_at INTEGER NOT NULL,last_at INTEGER NOT NULL,
@@ -38,6 +39,7 @@ export async function recommendationDiagnostics(){
  return {generatedAt:now,windowDays:7,miniLM:{mode:process.env.SEMANTIC_MODE==='active'?'active requested — approval gate applies':process.env.SEMANTIC_MODEL_DIR?'shadow':'not configured',latest:shadow,evaluation,
   cachedEmbeddings:exists('recommendation_embeddings')?scalar(`SELECT COUNT(*) n FROM recommendation_embeddings WHERE expires>${now}`):0},
   onlineRanker:onlineRankerDiagnostics(profiles),
+  rankingEvaluation:{...rankingReportStatus(),profileNames:Object.fromEntries(profiles.flatMap(p=>[[p.id,p.name],...(p.historyUserId?[[p.historyUserId,p.name]]:[])]))},
   standaloneRecommender:standaloneRecommender.status(profiles),
   worker:health?{...health,status:now-health.updated<60000?'healthy':'heartbeat stale'}:{status:'not measured',updated:null,rssBytes:null,cpuMs:null},
   api:{rssBytes:process.memoryUsage().rss,uptimeSeconds:process.uptime()},providers,

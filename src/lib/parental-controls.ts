@@ -252,6 +252,8 @@ export async function parentalResponse(request: HttpRequest, response: Response,
   }
   if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) return response;
   if (name.startsWith('profiles') || name.startsWith('youtube')) return response;
+  // Admin-only numeric report contains no media/artwork to wrap. Preserve download headers and its integrity hashes.
+  if (name === 'recommender' && request.nextUrl.searchParams.get('export') === 'ranking-report') return response;
   if (isKids(profile) && name === 'trailer') return HttpResponse.json({ success: true, trailer: null });
   const data = await response.json();
   if (name === 'subtitles' && Array.isArray(data.subtitles)) {
