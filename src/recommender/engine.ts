@@ -1,3 +1,6 @@
+import { recordOnlineOutcome } from '@/lib/recommendation-online-ranker';
+import { randomUUID } from 'node:crypto';
+import { enqueueObservation, exposure, observationDatabase, queueWarmStart } from './observations';
 import type { MediaItem, MediaRowSection } from '@/types';
 import { readState } from '@/state/database';
 import { contentKey, recommendationSignals, type RecommendationOrigin, type RecommendationSignals } from '@/lib/recommendation-signals';
@@ -51,6 +54,7 @@ import {
   loadModelV2,
   loadProfileModelWithPrior,
   pruneEventLog,
+  promotionGate,
   resetProfileV2,
   rollbackToCheckpoint,
   sampleReplayBatch,
@@ -60,13 +64,6 @@ import {
 
 const NEGATIVE_SETTLE_MS = 15 * 60_000;
 const MAX_NEG_PER_POS_RATIO = 4;
-
-const POSITIVE_EVENT_WEIGHTS: Record<string, number> = {
-  play: 0.35,
-  start: 0.45,
-  sustained: 0.85,
-  complete: 1.0,
-};
 
 function rowEligibleForRerank(rowId: string): boolean {
   return (
@@ -123,7 +120,8 @@ export function indexAndScoreFeedV2(
 
     // 2. Load v2 model + cached MiniLM embeddings + user taste clusters
     const { model } = loadProfileModelWithPrior(pid);
-    const baselineWeights = createInitialWeights(pid, kids);
+    const feedId = randomUUID();
+    const exposureDb = observationDatabase();
     const embeddings = loadLatestEmbeddings();
     const { centroid: userCentroid, clusters: userClusters } = buildUserTasteVectors(params.signals, embeddings);
 
@@ -143,7 +141,7 @@ export function indexAndScoreFeedV2(
     `);
 
     const stageCfg = getStageConfig();
-    const applyLiveOrder = stageCfg.stage !== 'shadow' && model.updates >= 10;
+    const applyLiveOrder = stageCfg.stage !== 'shadow' && promotionGate(pid).eligible;
     const blendW = stageCfg.stage === 'live' ? 1.0 : stageCfg.blendWeight;
     const outputRows: MediaRowSection[] = [];
     const externalKeys = new Set<string>();
@@ -186,14 +184,17 @@ export function indexAndScoreFeedV2(
             isKids: kids,
           });
           const fArr = featuresToArray(fObj);
-          const baseOut = forwardV2(baselineWeights, fArr, itemEmb, userCentroid);
+          // Production provides an ordering, not a calibrated engagement probability.
+          const baselineScore = 1 - idx / Math.max(1, row.items.length);
           const v2Out = forwardV2(model.weights, fArr, itemEmb, userCentroid);
           return {
-            item,
+            item: { ...item, recommendation: { id: randomUUID(), rowId: row.id } },
+            itemEmb,
+            sources: rawSources ? Array.from(rawSources) : [],
             key,
             features: Array.from(fArr),
             baselineRank: idx + 1,
-            baselineProb: baseOut.prob,
+            baselineProb: baselineScore,
             v2Prob: v2Out.prob,
           };
         });
@@ -202,6 +203,13 @@ export function indexAndScoreFeedV2(
         const v2RankMap = new Map(byV2.map((e, i) => [e.key, i + 1]));
 
         for (const entry of scored) {
+          exposureDb.prepare(`INSERT INTO recommender_exposures VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+            .run(pid, entry.item.recommendation.id, row.id, entry.key, feedId, MODEL_SCHEMA_VERSION,
+              `${MODEL_SCHEMA_VERSION}:${model.updates}:${model.updatedAt}`, JSON.stringify(entry.features),
+              entry.itemEmb ? JSON.stringify(entry.itemEmb) : null, userCentroid ? JSON.stringify(userCentroid) : null,
+              entry.baselineRank, v2RankMap.get(entry.key) || entry.baselineRank, entry.baselineProb,
+              lookupV1Prob(pid, row.id, entry.key) || null,
+              JSON.stringify(lookupV1Snapshot(pid,row.id,entry.key)), entry.v2Prob, JSON.stringify(entry.sources), now);
           upsert.run(
             pid,
             row.id,
@@ -226,7 +234,7 @@ export function indexAndScoreFeedV2(
           });
           outputRows.push({ ...row, items: reranked.map(r => r.item) });
         } else {
-          outputRows.push(row);
+          outputRows.push({ ...row, items: scored.map(entry => entry.item) });
         }
       }
       db.exec('RELEASE rec_v2_candidates');
@@ -253,20 +261,14 @@ export function indexAndScoreFeedV2(
   }
 }
 
-function lookupV1Prob(profileId: string, rowId: string, contentKeyVal: string): number {
-  try {
-    const db = ensureRegistryTables();
-    const hasV1 = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_online_candidates'").get(),
-    );
-    if (!hasV1) return 0;
-    const row = db.prepare(
-      'SELECT online_prob FROM recommendation_online_candidates WHERE profile_id=? AND row_id=? AND content_key=?',
-    ).get(profileId, rowId, contentKeyVal) as { online_prob?: number } | undefined;
-    return Number(row?.online_prob || 0);
-  } catch {
-    return 0;
-  }
+function lookupV1Snapshot(profileId: string, rowId: string, key: string) {
+  const db = ensureRegistryTables();
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_online_candidates'").get()) return null;
+  return db.prepare('SELECT features_json,baseline_rank,online_rank,baseline_prob,online_prob FROM recommendation_online_candidates WHERE profile_id=? AND row_id=? AND content_key=?')
+    .get(profileId,rowId,key) as {features_json:string;baseline_rank:number;online_rank:number;baseline_prob:number;online_prob:number}|undefined;
+}
+function lookupV1Prob(profileId: string,rowId: string,key: string): number {
+  return lookupV1Snapshot(profileId,rowId,key)?.online_prob || 0;
 }
 
 function applyV2UpdateWithMetrics(
@@ -365,167 +367,125 @@ function applyV2UpdateWithMetrics(
   saveModelV2(model);
 }
 
-/** Observe a live impression or playback outcome into the append-only training log & update v2 online. */
+/** API ingestion is append-only and cheap; the worker owns all gradient updates. */
 export function observeRecommenderOutcomeV2(
-  profileId: string,
-  itemKey: string,
-  origin: RecommendationOrigin | undefined,
-  event: string,
-  watchSeconds = 0,
-  nowMs = Date.now(),
+  profileId: string, itemKey: string, origin: RecommendationOrigin | undefined,
+  event: string, watchSeconds = 0, nowMs = Date.now(),
 ): void {
-  if (!origin?.id || !origin.rowId) return;
-  const db = ensureRegistryTables();
-  const pid = (profileId || 'default').trim() || 'default';
-
-  const cand = db.prepare(
-    'SELECT features_json, baseline_rank, v2_rank, baseline_prob, v2_prob FROM recommender_candidates_v2 WHERE profile_id=? AND row_id=? AND content_key=?',
-  ).get(pid, origin.rowId, itemKey) as {
-    features_json: string; baseline_rank: number; v2_rank: number; baseline_prob: number; v2_prob: number;
-  } | undefined;
-
-  const existing = db.prepare(
-    'SELECT id, features_json, baseline_rank, v2_rank, baseline_prob, v2_prob, label, sample_weight, evaluated FROM recommender_events WHERE profile_id=? AND recommendation_id=? AND content_key=? ORDER BY id DESC LIMIT 1',
-  ).get(pid, origin.id, itemKey) as {
-    id: number; features_json: string; baseline_rank: number; v2_rank: number;
-    baseline_prob: number; v2_prob: number; label: number; sample_weight: number; evaluated: number;
-  } | undefined;
-
-  if (event === 'impression') {
-    if (existing || !cand) return;
-    const v1Prob = lookupV1Prob(pid, origin.rowId, itemKey);
-    const context = { hour: new Date(nowMs).getHours(), day: new Date(nowMs).getDay() };
-    db.prepare(`
-      INSERT INTO recommender_events
-      (schema_version, created_at, profile_id, recommendation_id, row_id, content_key, event_type,
-       label, sample_weight, watch_seconds, context_json, features_json,
-       baseline_prob, v1_prob, v2_prob, baseline_rank, v2_rank, settled, evaluated, updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?)
-    `).run(
-      MODEL_SCHEMA_VERSION, nowMs, pid, origin.id, origin.rowId, itemKey, 'impression',
-      -1, 0, 0, JSON.stringify(context), cand.features_json,
-      cand.baseline_prob, v1Prob, cand.v2_prob, cand.baseline_rank, cand.v2_rank, nowMs,
-    );
-    return;
-  }
-
-  const targetStrength = POSITIVE_EVENT_WEIGHTS[event];
-  if (!targetStrength) return;
-
-  const featuresJson = existing?.features_json || cand?.features_json;
-  if (!featuresJson) return;
-  const baselineRank = existing?.baseline_rank ?? cand!.baseline_rank;
-  const v2Rank = existing?.v2_rank ?? cand!.v2_rank;
-  const baselineProb = existing?.baseline_prob ?? cand!.baseline_prob;
-  const v2Prob = existing?.v2_prob ?? cand!.v2_prob;
-  const prevStrength = existing && existing.label === 1 ? existing.sample_weight : 0;
-  const deltaWeight = Math.max(0, targetStrength - prevStrength);
-  const firstEval = !existing || existing.evaluated === 0;
-  const v1Prob = lookupV1Prob(pid, origin.rowId, itemKey);
-
-  if (existing) {
-    db.prepare(`
-      UPDATE recommender_events
-      SET event_type=?, label=1, sample_weight=?, watch_seconds=MAX(watch_seconds,?),
-          settled=1, evaluated=1, updated_at=?
-      WHERE id=?
-    `).run(event, Math.max(prevStrength, targetStrength), Math.max(0, Math.round(watchSeconds)), nowMs, existing.id);
-  } else {
-    const context = { hour: new Date(nowMs).getHours(), day: new Date(nowMs).getDay() };
-    db.prepare(`
-      INSERT INTO recommender_events
-      (schema_version, created_at, profile_id, recommendation_id, row_id, content_key, event_type,
-       label, sample_weight, watch_seconds, context_json, features_json,
-       baseline_prob, v1_prob, v2_prob, baseline_rank, v2_rank, settled, evaluated, updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?)
-    `).run(
-      MODEL_SCHEMA_VERSION, nowMs, pid, origin.id, origin.rowId, itemKey, event,
-      1, targetStrength, Math.max(0, Math.round(watchSeconds)), JSON.stringify(context), featuresJson,
-      baselineProb, v1Prob, v2Prob, baselineRank, v2Rank, nowMs,
-    );
-  }
-
-  if (deltaWeight <= 0.01) return;
-
-  const featuresArr = JSON.parse(featuresJson) as number[];
-  const features = featuresToArray(featuresArr);
-  addReplayExample(pid, itemKey, origin.rowId, 1, targetStrength, featuresArr, nowMs);
-
-  const embeddings = loadLatestEmbeddings([itemKey]);
-  const signals = recommendationSignals(pid);
-  const recentKeys = signals.recentItems.slice(0, 30).map(contentKey);
-  const recentEmbs = loadLatestEmbeddings([...recentKeys, itemKey]);
-  const { centroid: userCentroid } = buildUserTasteVectors(signals, recentEmbs);
-  const itemEmb = embeddings.get(itemKey) || recentEmbs.get(itemKey) || null;
-
-  const { priorModel, sharedId } = loadProfileModelWithPrior(pid);
-  const staticPrior = createInitialWeights(sharedId, isKidsProfile(pid));
-  const evalInfo = firstEval ? { baselineRank, v2Rank, baselineProb, v2Prob } : undefined;
-
-  applyV2UpdateWithMetrics(pid, priorModel.weights, features, 1, deltaWeight, {
-    itemEmb,
-    userCentroid,
-    replayProfileId: pid,
-    embeddings: recentEmbs,
-    evalInfo,
-    nowMs,
-  });
-
-  // Gentle hierarchical update to shared adult/kids prior
-  applyV2UpdateWithMetrics(sharedId, staticPrior, features, 1, deltaWeight * 0.35, {
-    lr: 0.006,
-    itemEmb,
-    userCentroid,
-    nowMs,
-  });
+  enqueueObservation((profileId || 'default').trim() || 'default', itemKey, origin, event, watchSeconds, nowMs);
 }
 
-/** Settle unclicked impressions after 15m into weak negatives + BPR replay updates. */
-export function processPendingNegativesV2(nowMs = Date.now(), limit = 25): number {
+/** Single transactional writer across processes. A crash leaves an observation available for retry. */
+export function processRecommenderObservations(limit = 25): number {
   const db = ensureRegistryTables();
-  const rows = db.prepare(`
-    SELECT id, profile_id, row_id, content_key, features_json, baseline_rank, v2_rank, baseline_prob, v2_prob
-    FROM recommender_events
-    WHERE settled=0 AND label=-1 AND created_at<=?
-    ORDER BY created_at ASC
-    LIMIT ?
-  `).all(nowMs - NEGATIVE_SETTLE_MS, limit) as Array<{
-    id: number; profile_id: string; row_id: string; content_key: string;
-    features_json: string; baseline_rank: number; v2_rank: number; baseline_prob: number; v2_prob: number;
-  }>;
-
-  let settledCount = 0;
-  for (const row of rows) {
-    const { model, priorModel, sharedId } = loadProfileModelWithPrior(row.profile_id);
-    const maxNegs = Math.max(8, model.positives * MAX_NEG_PER_POS_RATIO);
-    const shouldTrain = model.negatives < maxNegs;
-
-    db.prepare('UPDATE recommender_events SET label=0, sample_weight=?, settled=1, evaluated=?, updated_at=? WHERE id=?')
-      .run(shouldTrain ? 0.25 : 0, shouldTrain ? 1 : 0, nowMs, row.id);
-
-    if (shouldTrain) {
-      const featuresArr = JSON.parse(row.features_json) as number[];
-      const features = featuresToArray(featuresArr);
-      addReplayExample(row.profile_id, row.content_key, row.row_id, 0, 0.25, featuresArr, nowMs);
-      const staticPrior = createInitialWeights(sharedId, isKidsProfile(row.profile_id));
-
-      applyV2UpdateWithMetrics(row.profile_id, priorModel.weights, features, 0, 0.25, {
-        replayProfileId: row.profile_id,
-        evalInfo: {
-          baselineRank: row.baseline_rank,
-          v2Rank: row.v2_rank,
-          baselineProb: row.baseline_prob,
-          v2Prob: row.v2_prob,
-        },
-        nowMs,
-      });
-      applyV2UpdateWithMetrics(sharedId, staticPrior, features, 0, 0.08, { lr: 0.005, nowMs });
-    }
-    settledCount++;
+  observationDatabase();
+  let processed = 0;
+  for (let i = 0; i < limit; i++) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = db.prepare(`SELECT o.* FROM recommender_observations o
+        LEFT JOIN recommender_observation_state s ON s.observation_id=o.id
+        WHERE s.observation_id IS NULL ORDER BY o.id LIMIT 1`).get() as {
+          id: number; profile_id: string; recommendation_id: string; row_id: string; content_key: string;
+          event_type: string; watch_seconds: number; created_at: number;
+        } | undefined;
+      if (!row) { db.exec('COMMIT'); break; }
+      const snap = exposure(row.profile_id, row.content_key, { id: row.recommendation_id, rowId: row.row_id });
+      if (snap) {
+        const old = db.prepare(`SELECT * FROM recommender_events WHERE profile_id=? AND recommendation_id=? AND content_key=? AND schema_version=? ORDER BY id DESC LIMIT 1`)
+          .get(row.profile_id, row.recommendation_id, row.content_key, MODEL_SCHEMA_VERSION) as Record<string, any> | undefined;
+        const seconds = Number(old?.watch_seconds || 0) + row.watch_seconds;
+        const strength = row.event_type === 'complete' ? 1 : seconds >= 120 ? 0.85 : row.event_type === 'play' ? 0.15 : 0;
+        const prevStrength = old?.label === 1 ? Number(old.sample_weight) : 0;
+        const weight = Math.max(prevStrength, strength);
+        const label = weight > 0 ? 1 : -1;
+        const evaluated = Number(weight >= 0.85);
+        if (old) {
+          db.prepare(`UPDATE recommender_events SET event_type=?, label=?, sample_weight=?, watch_seconds=?,
+            settled=?, evaluated=?, updated_at=? WHERE id=?`)
+            .run(row.event_type, label, weight, seconds, evaluated, evaluated, row.created_at, old.id);
+        } else {
+          db.prepare(`INSERT INTO recommender_events
+            (schema_version,created_at,profile_id,recommendation_id,row_id,content_key,event_type,label,sample_weight,watch_seconds,
+             context_json,features_json,baseline_prob,v1_prob,v2_prob,baseline_rank,v2_rank,settled,evaluated,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+            .run(MODEL_SCHEMA_VERSION,row.created_at,row.profile_id,row.recommendation_id,row.row_id,row.content_key,row.event_type,
+              label,weight,seconds,JSON.stringify({ feedId:snap.feed_id,modelVersion:snap.model_version }),snap.features_json,
+              snap.baseline_score,snap.v1_prob || 0,snap.v2_prob,snap.baseline_rank,snap.v2_rank,evaluated,evaluated,row.created_at);
+        }
+        if (snap.v1_snapshot && JSON.parse(snap.v1_snapshot)) {
+          recordOnlineOutcome(row.profile_id,row.content_key,{id:row.recommendation_id,rowId:row.row_id},row.event_type,seconds,JSON.parse(snap.v1_snapshot));
+        }
+        const delta = Math.max(0, weight - prevStrength);
+        if (delta > 0) {
+          const features = JSON.parse(snap.features_json) as number[];
+          const itemEmb = snap.item_embedding ? JSON.parse(snap.item_embedding) : null;
+          const userCentroid = snap.user_embedding ? JSON.parse(snap.user_embedding) : null;
+          const { priorModel, sharedId } = loadProfileModelWithPrior(row.profile_id);
+          addReplayExample(row.profile_id,row.content_key,row.row_id,1,weight,features,row.created_at);
+          applyV2UpdateWithMetrics(row.profile_id,priorModel.weights,featuresToArray(features),1,delta,{
+            itemEmb,userCentroid,replayProfileId:row.profile_id,nowMs:row.created_at,
+          });
+          applyV2UpdateWithMetrics(sharedId,createInitialWeights(sharedId,isKidsProfile(row.profile_id)),featuresToArray(features),1,delta*0.35,{
+            itemEmb,userCentroid,lr:0.006,nowMs:row.created_at,
+          });
+        }
+      }
+      db.prepare('INSERT INTO recommender_observation_state VALUES(?,?)').run(row.id,Date.now());
+      db.exec('COMMIT');
+      processed++;
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
+  return processed;
+}
 
+/** Unselected impressions are weak, uncertain negatives; they are not explicit dislikes. */
+export function processPendingNegativesV2(nowMs = Date.now(), limit = 25): number {
+  processRecommenderObservations(limit * 4);
+  const db = ensureRegistryTables();
+  const ids = db.prepare(`SELECT id FROM recommender_events WHERE schema_version=? AND settled=0 AND created_at<=? ORDER BY id LIMIT ?`)
+    .all(MODEL_SCHEMA_VERSION,nowMs-NEGATIVE_SETTLE_MS,limit) as Array<{id:number}>;
+  for (const { id } of ids) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = db.prepare('SELECT * FROM recommender_events WHERE id=? AND settled=0').get(id) as Record<string,any> | undefined;
+      if (row) {
+        const { model,priorModel,sharedId } = loadProfileModelWithPrior(row.profile_id);
+        const train = model.negatives < Math.max(8,model.positives * MAX_NEG_PER_POS_RATIO);
+        const snap = exposure(row.profile_id,row.content_key,{ id:row.recommendation_id,rowId:row.row_id });
+        db.prepare('UPDATE recommender_events SET label=0,sample_weight=?,settled=1,evaluated=1,updated_at=? WHERE id=?')
+          .run(train ? 0.05 : 0,nowMs,id);
+        if (train && snap) {
+          const features = JSON.parse(row.features_json) as number[];
+          const itemEmb = snap.item_embedding ? JSON.parse(snap.item_embedding) : null;
+          const userCentroid = snap.user_embedding ? JSON.parse(snap.user_embedding) : null;
+          addReplayExample(row.profile_id,row.content_key,row.row_id,0,0.05,features,nowMs);
+          applyV2UpdateWithMetrics(row.profile_id,priorModel.weights,featuresToArray(features),0,0.05,{
+            itemEmb,userCentroid,replayProfileId:row.profile_id,nowMs,
+          });
+          applyV2UpdateWithMetrics(sharedId,createInitialWeights(sharedId,isKidsProfile(row.profile_id)),featuresToArray(features),0,0.02,{itemEmb,userCentroid,lr:0.005,nowMs});
+        }
+      }
+      db.exec('COMMIT');
+    } catch(error) { db.exec('ROLLBACK'); throw error; }
+  }
   pruneEventLog();
-  return settledCount;
+  return ids.length;
+}
+
+export function processRecommenderTrainingJob(): boolean {
+  const db = observationDatabase();
+  // Warm-start is bounded and synchronous in the worker; an immediate transaction prevents competing writers.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const job = db.prepare("SELECT * FROM recommender_training_jobs WHERE state='queued' ORDER BY created_at LIMIT 1").get() as {id:string;profile_id:string}|undefined;
+    if (!job) { db.exec('COMMIT'); return false; }
+    db.prepare("UPDATE recommender_training_jobs SET state='running',attempts=attempts+1 WHERE id=?").run(job.id);
+    const result = warmStartProfileV2(job.profile_id);
+    db.prepare("UPDATE recommender_training_jobs SET state='done',result=? WHERE id=?").run(JSON.stringify(result),job.id);
+    db.exec('COMMIT');
+    return true;
+  } catch(error) { db.exec('ROLLBACK'); throw error; }
 }
 
 /**
@@ -744,7 +704,7 @@ export function standaloneRecommenderStatus(
   }
 
   const stageConfig = getStageConfig();
-  const modelRows = db.prepare('SELECT * FROM recommender_models_v2 ORDER BY CASE WHEN profile_id IN (?,?) THEN 0 ELSE 1 END, updated_at DESC')
+  const modelRows = db.prepare('SELECT * FROM recommender_models_v2 WHERE schema_version=3 ORDER BY CASE WHEN profile_id IN (?,?) THEN 0 ELSE 1 END, updated_at DESC')
     .all(HOUSEHOLD_PRIOR_ID, KIDS_PRIOR_ID) as Array<Record<string, unknown>>;
 
   const eventCounts = db.prepare(
@@ -756,12 +716,13 @@ export function standaloneRecommenderStatus(
 
   const models = modelRows.map(r => {
     const pid = String(r.profile_id);
-    const evalCount = Number(r.shadow_evaluated || 0);
+
     const rankMetrics = pid === HOUSEHOLD_PRIOR_ID || pid === KIDS_PRIOR_ID
-      ? { baselineAuc: null, v1Auc: null, v2Auc: null, baselineNdcg10: null, v2Ndcg10: null }
+      ? { baselineAuc: null, v1Auc: null, v2Auc: null, baselineNdcg10: null, v2Ndcg10: null, v2Brier:null, baselineBrier:null }
       : computeRankingMetrics(pid);
-    const v2Brier = evalCount > 0 ? Number(r.v2_brier_sum || 0) / evalCount : null;
-    const baseBrier = evalCount > 0 ? Number(r.baseline_brier_sum || 0) / evalCount : null;
+    const v2Brier = rankMetrics.v2Brier;
+    const baseBrier = null;
+    const gate = promotionGate(pid);
     return {
       profileId: pid,
       profile: nameOf.get(pid) || pid,
@@ -771,10 +732,10 @@ export function standaloneRecommenderStatus(
       updates: Number(r.updates || 0),
       positives: Number(r.positives || 0),
       negatives: Number(r.negatives || 0),
-      shadowEvaluated: evalCount,
-      v2Wins: Number(r.v2_wins || 0),
-      baselineWins: Number(r.baseline_wins || 0),
-      ties: Number(r.ties || 0),
+      shadowEvaluated: gate.metrics.evaluatedCount,
+      v2Wins: gate.metrics.v2Wins,
+      baselineWins: gate.metrics.baselineWins,
+      ties: gate.metrics.ties,
       v2Brier,
       baselineBrier: baseBrier,
       v2Auc: rankMetrics.v2Auc,
@@ -784,11 +745,8 @@ export function standaloneRecommenderStatus(
       baselineNdcg10: rankMetrics.baselineNdcg10,
       warmStartedAt: Number(r.warm_started_at || 0),
       updatedAt: Number(r.updated_at || 0),
-      readyToPromote:
-        evalCount >= stageConfig.minEvaluatedForAutoPromote &&
-        v2Brier !== null &&
-        baseBrier !== null &&
-        v2Brier <= baseBrier,
+      readyToPromote: gate.eligible,
+      promotion: { reason:gate.reason, opportunities:gate.metrics.opportunities, observedDays:gate.metrics.observedDays, ndcgLift95:gate.metrics.ndcgLift95 },
     };
   });
 
@@ -826,6 +784,9 @@ export function standaloneRecommenderStatus(
 export const standaloneRecommender = {
   indexAndScoreFeed: indexAndScoreFeedV2,
   observeOutcome: observeRecommenderOutcomeV2,
+  processObservations: processRecommenderObservations,
+  processTrainingJob: processRecommenderTrainingJob,
+  queueWarmStart,
   processPendingNegatives: processPendingNegativesV2,
   warmStartProfile: warmStartProfileV2,
   previewRetrieval: previewStandaloneRetrieval,

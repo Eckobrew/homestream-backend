@@ -26,6 +26,8 @@ while (!stopping) {
     if(Date.now()-lastHeartbeat>15000){workerHeartbeat();lastHeartbeat=Date.now();}
     const job = claimFeedBuild();
     if (!job) {
+      standaloneRecommender.processObservations(25);
+      if (standaloneRecommender.processTrainingJob()) continue;
       let warmed = !stopping ? await warmSemanticStep(8) : 0;
       if (!stopping && warmed === 0) warmed = await warmEnrichmentStep(3);
       await new Promise(resolve => setTimeout(resolve, warmed > 0 ? 1500 : 1000));

@@ -35,7 +35,7 @@ export const MLP_H2 = 16;
 export const EMB_IN_DIM = 384;
 export const TOWER_DIM = 32;
 
-export const MODEL_SCHEMA_VERSION = 2;
+export const MODEL_SCHEMA_VERSION = 3;
 export const MODEL_ARCH_V2 = 'v2-wide-deep-fm' as const;
 
 export type ModelStage = 'shadow' | 'blended' | 'live';
@@ -69,7 +69,7 @@ export interface RecommenderStageConfig {
 export const DEFAULT_STAGE_CONFIG: RecommenderStageConfig = {
   stage: 'shadow',
   blendWeight: 0.25,
-  minEvaluatedForAutoPromote: 30,
+  minEvaluatedForAutoPromote: 200,
 };
 
 export interface TournamentMetrics {

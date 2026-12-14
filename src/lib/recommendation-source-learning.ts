@@ -1,3 +1,4 @@
+import { exposure } from '@/recommender/observations';
 import { stateDatabase } from '@/state/database';
 import type { MediaRowSection } from '@/types';
 import { candidateKey, type SuggestionSource } from './recommendation-fusion';
@@ -35,8 +36,8 @@ export function rememberCandidateSources(profile: string, rows: MediaRowSection[
 }
 export function recordSourceOutcome(profile: string, key: string, origin: { id: string; rowId: string }, event: string, seconds: number) {
   const db = database();
-  const candidate = db.prepare('SELECT sources_json FROM recommendation_candidates WHERE profile_id=? AND row_id=? AND content_key=? AND created_at>?')
-    .get(profile, origin.rowId, key, Date.now() - 86400000) as {sources_json:string} | undefined;
+  const snap = exposure(profile, key, origin);
+  const candidate = snap ? { sources_json: snap.sources_json } : undefined;
   const existing = db.prepare('SELECT 1 FROM recommendation_source_outcomes WHERE profile_id=? AND recommendation_id=? LIMIT 1').get(profile, origin.id);
   if (candidate && !existing) for (const source of JSON.parse(candidate.sources_json) as string[]) {
     db.prepare(`INSERT OR IGNORE INTO recommendation_source_outcomes(profile_id,recommendation_id,content_key,row_id,source,updated_at) VALUES(?,?,?,?,?,?)`)

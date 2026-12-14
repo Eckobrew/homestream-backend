@@ -1,3 +1,4 @@
+import { observationDatabase } from './observations';
 import { randomUUID } from 'node:crypto';
 import { readState, stateDatabase } from '@/state/database';
 import { HOUSEHOLD_PRIOR_ID, KIDS_PRIOR_ID } from '@/lib/recommendation-online-ranker';
@@ -9,7 +10,6 @@ import {
   type CheckpointSummary,
   type ModelStage,
   type RecommenderStageConfig,
-  type TrainingEventExport,
   type WideDeepFMWeights,
 } from './types';
 import {
@@ -63,6 +63,8 @@ export function ensureRegistryTables() {
         weights_blob BLOB NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS recommender_checkpoint_state (
+        checkpoint_id TEXT PRIMARY KEY, state_json TEXT NOT NULL, adam_blob BLOB NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_rec_ckpt_profile ON recommender_checkpoints(profile_id, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS recommender_candidates_v2 (
@@ -173,6 +175,10 @@ export function loadModelV2(profileId: string, fallbackWeights?: WideDeepFMWeigh
     };
   }
 
+  if (row) {
+    db.exec('CREATE TABLE IF NOT EXISTS recommender_legacy_models AS SELECT * FROM recommender_models_v2 WHERE 0');
+    db.prepare('INSERT INTO recommender_legacy_models SELECT * FROM recommender_models_v2 WHERE profile_id=?').run(pid);
+  }
   const weights = fallbackWeights ? cloneWeights(fallbackWeights) : createInitialWeights(pid, isKidsProfile(pid));
   const adam = createAdamState();
   const now = Date.now();
@@ -296,6 +302,8 @@ export function createCheckpoint(profileId: string, note = 'Manual checkpoint'):
     TOTAL_V2_PARAMS, model.updates, note.slice(0, 140), JSON.stringify(metrics),
     serializeWeights(model.weights), now,
   );
+  const {weights: _weights, adam: _adam, ...state} = model;
+  db.prepare('INSERT INTO recommender_checkpoint_state VALUES(?,?,?)').run(checkpointId,JSON.stringify(state),serializeAdamState(model.adam));
   // Keep latest 25 checkpoints per profile
   db.prepare(`
     DELETE FROM recommender_checkpoints
@@ -304,6 +312,7 @@ export function createCheckpoint(profileId: string, note = 'Manual checkpoint'):
     )
   `).run(model.profileId, model.profileId);
 
+  db.prepare('DELETE FROM recommender_checkpoint_state WHERE checkpoint_id NOT IN (SELECT checkpoint_id FROM recommender_checkpoints)').run();
   return {
     checkpointId,
     profileId: model.profileId,
@@ -344,13 +353,14 @@ export function listCheckpoints(profileId?: string): CheckpointSummary[] {
 export function rollbackToCheckpoint(checkpointId: string): { ok: boolean; profileId?: string; updates?: number } {
   const db = ensureRegistryTables();
   const row = db.prepare('SELECT * FROM recommender_checkpoints WHERE checkpoint_id=?').get(checkpointId) as Record<string, unknown> | undefined;
-  if (!row) return { ok: false };
+  if (!row || Number(row.schema_version) !== MODEL_SCHEMA_VERSION || Number(row.param_count) !== TOTAL_V2_PARAMS) return { ok: false };
   const profileId = String(row.profile_id);
   const weights = deserializeWeights(row.weights_blob as Uint8Array);
-  const current = loadModelV2(profileId);
+  const state = db.prepare('SELECT * FROM recommender_checkpoint_state WHERE checkpoint_id=?').get(checkpointId) as {state_json:string;adam_blob:Uint8Array}|undefined;
+  if (!state) return {ok:false};
+  const current = { ...loadModelV2(profileId), ...JSON.parse(state.state_json), profileId } as StoredModelV2;
   current.weights = weights;
-  current.adam = createAdamState();
-  current.updates = Number(row.updates || current.updates);
+  current.adam = deserializeAdamState(state.adam_blob);
   current.updatedAt = Date.now();
   saveModelV2(current);
   return { ok: true, profileId, updates: current.updates };
@@ -426,81 +436,87 @@ export function computeAuc(samples: Array<{ label: number; prob: number }>): num
   return concordant / (pos.length * neg.length);
 }
 
-/** Exact AUC and NDCG@10 from evaluated append-only `recommender_events`. */
-export function computeRankingMetrics(profileId?: string): {
-  evaluatedCount: number;
-  baselineAuc: number | null;
-  v1Auc: number | null;
-  v2Auc: number | null;
-  baselineNdcg10: number | null;
-  v2Ndcg10: number | null;
-} {
-  const db = ensureRegistryTables();
-  const rows = (profileId
-    ? db.prepare('SELECT label, baseline_prob, v1_prob, v2_prob, baseline_rank, v2_rank FROM recommender_events WHERE profile_id=? AND evaluated=1 AND label IN (0,1) ORDER BY created_at DESC LIMIT 2000').all(profileId)
-    : db.prepare('SELECT label, baseline_prob, v1_prob, v2_prob, baseline_rank, v2_rank FROM recommender_events WHERE evaluated=1 AND label IN (0,1) ORDER BY created_at DESC LIMIT 2000').all()
-  ) as Array<{
-    label: number; baseline_prob: number; v1_prob: number; v2_prob: number; baseline_rank: number; v2_rank: number;
-  }>;
+export interface RankingObservation {
+  label: number; baseline_prob: number; v1_prob: number; v2_prob: number;
+  baseline_rank: number; v2_rank: number; context_json: string; row_id: string; profile_id: string; created_at: number;
+}
 
-  if (!rows.length) {
-    return { evaluatedCount: 0, baselineAuc: null, v1Auc: null, v2Auc: null, baselineNdcg10: null, v2Ndcg10: null };
+/** Ranking metrics over the SAME observed candidates within each feed/row, not across unrelated rows. */
+export function summarizeRankingObservations(rows: RankingObservation[]) {
+  const groups = new Map<string, RankingObservation[]>();
+  for (const row of rows) {
+    let context: {feedId?:string} = {};
+    try { context = JSON.parse(row.context_json); } catch { continue; }
+    if (!context.feedId) continue;
+    const key = `${row.profile_id}:${context.feedId}:${row.row_id}`;
+    const group = groups.get(key) || []; group.push(row); groups.set(key,group);
   }
-
-  const baselineAuc = computeAuc(rows.map(r => ({ label: r.label, prob: r.baseline_prob })));
-  const v1Samples = rows.filter(r => r.v1_prob > 0).map(r => ({ label: r.label, prob: r.v1_prob }));
-  const v1Auc = computeAuc(v1Samples);
-  const v2Auc = computeAuc(rows.map(r => ({ label: r.label, prob: r.v2_prob })));
-
-  // NDCG@10 over positive watch events: 1 / log2(rank + 1) for rank <= 10, 0 otherwise
-  const positives = rows.filter(r => r.label === 1);
-  let baseNdcgSum = 0;
-  let v2NdcgSum = 0;
-  for (const p of positives) {
-    baseNdcgSum += p.baseline_rank >= 1 && p.baseline_rank <= 10 ? 1 / Math.log2(p.baseline_rank + 1) : 0;
-    v2NdcgSum += p.v2_rank >= 1 && p.v2_rank <= 10 ? 1 / Math.log2(p.v2_rank + 1) : 0;
+  const comparisons: Array<{ baseline:number; v2:number }> = [];
+  const ndcg = (group: RankingObservation[], field: 'baseline_rank'|'v2_rank') => {
+    const count = Math.min(10,group.filter(r=>r.label===1).length);
+    const ideal = Array.from({length:count},(_,i)=>1/Math.log2(i+2)).reduce((a,b)=>a+b,0);
+    const sorted = [...group].sort((a,b)=>a[field]-b[field]);
+    const dcg = sorted.slice(0,10).reduce((sum,r,i)=>sum+(r.label===1?1/Math.log2(i+2):0),0);
+    return ideal > 0 ? dcg/ideal : 0;
+  };
+  for (const group of groups.values()) {
+    if (!group.some(r=>r.label===1) || !group.some(r=>r.label===0)) continue;
+    comparisons.push({baseline:ndcg(group,'baseline_rank'),v2:ndcg(group,'v2_rank')});
   }
-
+  const mean = (values:number[])=>values.reduce((a,b)=>a+b,0)/Math.max(1,values.length);
+  const differences = comparisons.map(c=>c.v2-c.baseline);
+  // Deterministic paired bootstrap over whole opportunities, not individual correlated cards.
+  let seed = 1979;
+  const random = ()=>{ seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296; };
+  const boot = differences.length >= 2 ? Array.from({length:500},()=>
+    mean(differences.map(()=>differences[Math.floor(random()*differences.length)]))).sort((a,b)=>a-b) : [];
+  const lower = boot.length ? boot[Math.floor(boot.length*0.025)] : null;
+  const upper = boot.length ? boot[Math.floor(boot.length*0.975)] : null;
+  const positives = rows.filter(r=>r.label===1).length;
+  const negatives = rows.filter(r=>r.label===0).length;
+  const days = new Set(rows.map(r=>new Date(r.created_at).toISOString().slice(0,10))).size;
   return {
-    evaluatedCount: rows.length,
-    baselineAuc,
-    v1Auc,
-    v2Auc,
-    baselineNdcg10: positives.length ? baseNdcgSum / positives.length : null,
-    v2Ndcg10: positives.length ? v2NdcgSum / positives.length : null,
+    evaluatedCount: rows.length, positives, negatives, observedDays:days, opportunities:comparisons.length,
+    baselineAuc:computeAuc(rows.map(r=>({label:r.label,prob:r.baseline_prob}))),
+    v1Auc:computeAuc(rows.filter(r=>r.v1_prob>0).map(r=>({label:r.label,prob:r.v1_prob}))),
+    v2Auc:computeAuc(rows.map(r=>({label:r.label,prob:r.v2_prob}))),
+    baselineNdcg10:comparisons.length?mean(comparisons.map(c=>c.baseline)):null,
+    v2Ndcg10:comparisons.length?mean(comparisons.map(c=>c.v2)):null,
+    ndcgLift95:lower===null?null:{lower,upper:upper!},
+    v2Wins:differences.filter(d=>d>0).length, baselineWins:differences.filter(d=>d<0).length, ties:differences.filter(d=>d===0).length,
+    v2Brier:rows.length?mean(rows.map(r=>(r.v2_prob-r.label)**2)):null,
+    // The production heuristic produces ranks, NOT probabilities. Brier comparison would be meaningless.
+    baselineBrier:null,
+    limitations:'Observational exposed-candidate metrics; unshown outcomes are unknown. A controlled trial is required to establish benefit.',
   };
 }
 
-export function exportTrainingDatasetJsonl(limit = 5000): string {
-  const db = ensureRegistryTables();
-  const safeLimit = Math.max(1, Math.min(25000, Math.round(limit)));
-  const rows = db.prepare(
-    'SELECT * FROM recommender_events WHERE label IN (0,1) ORDER BY id DESC LIMIT ?',
-  ).all(safeLimit) as Array<Record<string, unknown>>;
+export function computeRankingMetrics(profileId?:string) {
+  const db=ensureRegistryTables();
+  const rows=db.prepare(`SELECT * FROM recommender_events WHERE schema_version=? AND evaluated=1 AND label IN (0,1)
+    ${profileId?'AND profile_id=?':''} ORDER BY created_at DESC LIMIT 2000`)
+    .all(...(profileId?[MODEL_SCHEMA_VERSION,profileId]:[MODEL_SCHEMA_VERSION])) as unknown as RankingObservation[];
+  return summarizeRankingObservations(rows);
+}
 
-  return rows.map(r => {
-    const rec: TrainingEventExport = {
-      schemaVersion: Number(r.schema_version || MODEL_SCHEMA_VERSION),
-      id: Number(r.id),
-      createdAt: Number(r.created_at),
-      profileId: String(r.profile_id),
-      recommendationId: String(r.recommendation_id),
-      rowId: String(r.row_id),
-      contentKey: String(r.content_key),
-      eventType: String(r.event_type),
-      label: Number(r.label),
-      sampleWeight: Number(r.sample_weight),
-      watchSeconds: Number(r.watch_seconds || 0),
-      context: JSON.parse(String(r.context_json || '{}')),
-      features: JSON.parse(String(r.features_json || '[]')),
-      baselineProb: Number(r.baseline_prob || 0),
-      v1Prob: Number(r.v1_prob || 0),
-      v2Prob: Number(r.v2_prob || 0),
-      baselineRank: Number(r.baseline_rank || 0),
-      v2Rank: Number(r.v2_rank || 0),
-    };
-    return JSON.stringify(rec);
-  }).join('\n');
+export function promotionGate(profileId:string) {
+  const metrics=computeRankingMetrics(profileId);
+  const enough=metrics.evaluatedCount>=Math.max(200,getStageConfig().minEvaluatedForAutoPromote) && metrics.positives>=20 &&
+    metrics.negatives>=20 && metrics.opportunities>=30 && metrics.observedDays>=3;
+  return { eligible:enough && metrics.ndcgLift95!==null && metrics.ndcgLift95.lower>0,
+    reason:!enough?'Needs 200+ outcomes, 20+ sustained positives and negatives, 30+ opportunities across 3+ days':
+      metrics.ndcgLift95===null || metrics.ndcgLift95.lower<=0?'No reliable positive ranking lift yet':'Eligible for a controlled trial',metrics };
+}
+
+/** Raw observations are immutable and retain their time for chronological evaluation. */
+export function exportTrainingDatasetJsonl(limit=5000):string {
+  const db=observationDatabase();
+  const safeLimit=Number.isFinite(limit)?Math.max(1,Math.min(25000,Math.round(limit))):5000;
+  const rows=db.prepare(`SELECT o.*,e.feed_id,e.schema_version,e.model_version,e.features_json,e.baseline_score,e.v1_prob,e.v2_prob,
+      e.baseline_rank,e.v2_rank FROM recommender_observations o JOIN recommender_exposures e
+      ON e.profile_id=o.profile_id AND e.recommendation_id=o.recommendation_id AND e.content_key=o.content_key
+      WHERE e.schema_version=? ORDER BY o.id DESC LIMIT ?`).all(MODEL_SCHEMA_VERSION,safeLimit) as Array<Record<string,unknown>>;
+  return rows.map(r=>JSON.stringify({...r,kind:'observation',features:JSON.parse(String(r.features_json)),features_json:undefined})).join('\n');
 }
 
 export function resetProfileV2(profileId: string): void {
@@ -509,4 +525,7 @@ export function resetProfileV2(profileId: string): void {
   db.prepare('DELETE FROM recommender_models_v2 WHERE profile_id=?').run(pid);
   db.prepare('DELETE FROM recommender_candidates_v2 WHERE profile_id=?').run(pid);
   db.prepare('DELETE FROM recommender_replay WHERE profile_id=?').run(pid);
+  observationDatabase().prepare('DELETE FROM recommender_exposures WHERE profile_id=?').run(pid);
+  observationDatabase().prepare('DELETE FROM recommender_observations WHERE profile_id=?').run(pid);
+  observationDatabase().prepare('DELETE FROM recommender_training_jobs WHERE profile_id=?').run(pid);
 }

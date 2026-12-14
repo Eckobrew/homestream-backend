@@ -1,3 +1,5 @@
+import { observationDatabase } from '@/recommender/observations';
+import { MODEL_SCHEMA_VERSION } from '@/recommender/types';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -39,6 +41,9 @@ test('metadata matching uses plot, keywords and people without inventing matches
 test('source outcomes are profile isolated, freeze evidence, require measured viewing and reset independently', () => {
   const title = item(2), row = {id:'recommended-for-you',title:'For You',items:[title]}, key = candidateKey(title);
   const origin = {id:'one',rowId:row.id};
+  const freeze = (id:string,sources:string[]) => observationDatabase().prepare('INSERT INTO recommender_exposures VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('alice',id,row.id,key,'feed',MODEL_SCHEMA_VERSION,'test','[]',null,null,1,1,1,null,null,0.5,JSON.stringify(sources),Date.now());
+  freeze(origin.id,['trakt']);
   rememberCandidateSources('alice',[row],new Map([[key,['trakt']]]));
   recordSourceOutcome('bob',key,origin,'impression',0);
   assert.deepEqual(sourceReport('bob'),[]);
@@ -55,6 +60,7 @@ test('source outcomes are profile isolated, freeze evidence, require measured vi
   assert.equal(sourceWeights('alice').trakt,1);
   for(let i=0;i<40;i++) {
     const exposure = {id:`exposure-${i}`,rowId:row.id};
+    freeze(exposure.id,['metadata']);
     recordSourceOutcome('alice',key,exposure,'impression',0);
   }
   assert.ok(sourceWeights('alice').metadata! >= 0.8 && sourceWeights('alice').metadata! <= 1.2);

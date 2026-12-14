@@ -206,11 +206,12 @@ test('standalone recommender runs shadow tournament, warm-start, Two-Tower retri
 
   // Simulate impressions + 1 positive sustained watch + 2 settled negatives
   const now = Date.now();
-  const origin = { id: 'rec-1', rowId: 'recommended-for-you' };
-  standaloneRecommender.observeOutcome('nathan', 'Movie:201', origin, 'impression', 0, now - 20 * 60_000);
-  standaloneRecommender.observeOutcome('nathan', 'Movie:301', origin, 'impression', 0, now - 20 * 60_000);
-  standaloneRecommender.observeOutcome('nathan', 'Movie:302', origin, 'impression', 0, now - 20 * 60_000);
-  standaloneRecommender.observeOutcome('nathan', 'Movie:201', origin, 'sustained', 300, now - 18 * 60_000);
+  const originFor = (id: number) => scoredRows[0].items.find(i => i.tmdbId === id)!.recommendation!;
+  standaloneRecommender.observeOutcome('nathan', 'Movie:201', originFor(201), 'impression', 0, now - 20 * 60_000);
+  standaloneRecommender.observeOutcome('nathan', 'Movie:301', originFor(301), 'impression', 0, now - 20 * 60_000);
+  standaloneRecommender.observeOutcome('nathan', 'Movie:302', originFor(302), 'impression', 0, now - 20 * 60_000);
+  standaloneRecommender.observeOutcome('nathan', 'Movie:201', originFor(201), 'watch', 60, now - 18 * 60_000);
+  standaloneRecommender.observeOutcome('nathan', 'Movie:201', originFor(201), 'watch', 60, now - 17 * 60_000);
   const settled = standaloneRecommender.processPendingNegatives(now, 10);
   assert.equal(settled, 2);
 
@@ -340,4 +341,56 @@ test('kids local retrieval uses verified per-profile certification, not genres',
   assert.equal(catalogAllowedForProfile('Movie:991', 'older'), true);
   db.prepare('UPDATE parental_certifications SET expires=0').run();
   assert.equal(catalogAllowedForProfile('Movie:991', 'older'), false);
+});
+
+test('real playback watch ticks train in the worker using immutable exposure features', async () => {
+  const { recordLearningProgress } = await import('@/lib/recommendation-signals');
+  const { loadModelV2 } = await import('@/recommender/registry');
+  writeState('profiles', [{ id: 'session-test', name: 'Test', isKids: false }]);
+  const movie = { id: 'tmdb-movie-98811', tmdbId: 98811, type: 'Movie' as const, title: 'Immutable pick', year: 2024,
+    genres: ['Drama'], overview: '', source: 'tmdb' as const, status: 'not_requested' as const, posterUrl: '', backdropUrl: '' };
+  const makeFeed = (score: number) => standaloneRecommender.indexAndScoreFeed('session-test', [{ id: 'recommended-for-you', title: 'Picks', items: [movie] }], {
+    signals: recommendationSignals('session-test'), fusionScores: new Map([['Movie:98811', score]]), metadataSupport: new Map(),
+  });
+  const initial = makeFeed(1)[0].items[0];
+  const db = stateDatabase();
+  const first = db.prepare('SELECT features_json FROM recommender_exposures WHERE recommendation_id=?').get(initial.recommendation!.id) as {features_json:string};
+  const second = makeFeed(0.1)[0].items[0];
+  assert.notEqual(initial.recommendation!.id, second.recommendation!.id);
+  const before = loadModelV2('session-test').updates;
+  const start = Date.now() - 300000;
+  const observation = { sessionId: 'actual-playback', recommendation: initial.recommendation };
+  for (let tick = 0; tick <= 2; tick++) recordLearningProgress('session-test', movie, tick * 60, 7200, viewingContext(), start + tick * 60000, observation);
+  assert.equal(loadModelV2('session-test').updates, before, 'API must not train synchronously');
+  standaloneRecommender.processObservations(50);
+  const summary = db.prepare('SELECT features_json,watch_seconds,sample_weight FROM recommender_events WHERE recommendation_id=?').get(initial.recommendation!.id) as {features_json:string;watch_seconds:number;sample_weight:number};
+  assert.equal(summary.features_json, first.features_json);
+  assert.equal(summary.watch_seconds, 120);
+  assert.equal(summary.sample_weight, 0.85);
+  assert.ok(loadModelV2('session-test').updates > before);
+  const after = loadModelV2('session-test').updates;
+  standaloneRecommender.processObservations(50);
+  assert.equal(loadModelV2('session-test').updates, after, 'reprocessing must be idempotent');
+  const count = (db.prepare('SELECT COUNT(*) n FROM recommender_observations').get() as {n:number}).n;
+  standaloneRecommender.observeOutcome('wrong-profile', 'Movie:98811', initial.recommendation, 'complete');
+  standaloneRecommender.observeOutcome('session-test', 'Movie:98811', {id:'unknown',rowId:'recommended-for-you'}, 'complete');
+  assert.equal((db.prepare('SELECT COUNT(*) n FROM recommender_observations').get() as {n:number}).n,count);
+});
+
+test('NDCG groups exposed candidates and uncertainty gates promotion; baseline is not a probability', async () => {
+  const { summarizeRankingObservations, promotionGate } = await import('@/recommender/registry');
+  const row = { profile_id:'metrics', context_json:JSON.stringify({feedId:'one'}),row_id:'row',created_at:Date.now(),v1_prob:0.5 };
+  const metrics = summarizeRankingObservations([
+    {...row,label:1,baseline_prob:0.9,v2_prob:0.8,baseline_rank:1,v2_rank:2},
+    {...row,label:1,baseline_prob:0.7,v2_prob:0.9,baseline_rank:3,v2_rank:1},
+    {...row,label:0,baseline_prob:0.8,v2_prob:0.1,baseline_rank:2,v2_rank:3},
+  ]);
+  assert.equal(metrics.v2Ndcg10,1);
+  assert.ok(metrics.baselineNdcg10! < 1);
+  assert.equal(metrics.opportunities,1);
+  assert.equal(metrics.baselineBrier,null);
+  assert.equal(promotionGate('session-test').eligible,false);
+  for (const line of standaloneRecommender.exportDatasetJsonl(20).split('\n').filter(Boolean)) {
+    const event=JSON.parse(line); assert.equal(event.kind,'observation'); assert.ok(event.model_version); assert.ok(event.feed_id);
+  }
 });

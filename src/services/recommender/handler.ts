@@ -67,8 +67,9 @@ async function handlePOST(request: HttpRequest) {
     const targets = body.profileId
       ? [body.profileId]
       : (profiles.length ? profiles.map(p => p.historyUserId || p.id) : ['default']);
-    const results = targets.map(pid => standaloneRecommender.warmStartProfile(pid));
-    return json({ success: true, results, status: standaloneRecommender.status() });
+    if (targets.some(pid => !profiles.some(p => p.id === pid || p.historyUserId === pid))) return json({ error: 'Unknown profile' }, 400);
+    const jobs = targets.map(pid => ({ profileId: pid, jobId: standaloneRecommender.queueWarmStart(pid) }));
+    return json({ success: true, queued: true, jobs }, 202);
   }
 
   if (action === 'checkpoint') {

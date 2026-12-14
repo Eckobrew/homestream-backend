@@ -1,5 +1,5 @@
 import { recordSourceOutcome, resetSourceLearning } from './recommendation-source-learning';
-import { recordOnlineOutcome, resetOnlineRanker } from './recommendation-online-ranker';
+import { resetOnlineRanker } from './recommendation-online-ranker';
 import { standaloneRecommender } from '@/recommender/engine';
 import { randomUUID } from 'node:crypto';
 import { playbackTarget, rememberPlaybackAvailability } from './playback-availability';
@@ -182,7 +182,6 @@ function attribute(profile: string, item: MediaItem, origin: RecommendationOrigi
   if (!origin) return;
   const db = learningDatabase();
   recordSourceOutcome(profile, contentKey(item), origin, event, seconds);
-  recordOnlineOutcome(profile, contentKey(item), origin, event, seconds);
   standaloneRecommender.observeOutcome(profile, contentKey(item), origin, event, seconds);
   db.prepare(`INSERT OR IGNORE INTO recommendation_attributions(profile_id,recommendation_id,content_key,row_id,artwork,variant,shown_at)
     VALUES(?,?,?,?,?,?,?)`).run(profile, origin.id, contentKey(item), origin.rowId, origin.artwork || '', experimentVariant(profile), Date.now());

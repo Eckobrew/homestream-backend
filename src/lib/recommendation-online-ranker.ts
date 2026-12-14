@@ -352,6 +352,7 @@ export function recordOnlineOutcome(
   origin: RecommendationOrigin,
   event: string,
   seconds = 0,
+  snapshot?: { features_json: string; baseline_rank: number; online_rank: number; baseline_prob: number; online_prob: number },
 ) {
   try {
     const db = database();
@@ -367,7 +368,7 @@ export function recordOnlineOutcome(
     } | undefined;
 
     if (!example) {
-      const candidate = db.prepare(
+      const candidate = snapshot || db.prepare(
         'SELECT features_json, baseline_rank, online_rank, baseline_prob, online_prob FROM recommendation_online_candidates WHERE profile_id=? AND row_id=? AND content_key=? AND created_at>?'
       ).get(pid, origin.rowId, key, now - 86_400_000) as {
         features_json: string; baseline_rank: number; online_rank: number; baseline_prob: number; online_prob: number;
