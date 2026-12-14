@@ -33,6 +33,12 @@ import {
   retrieveTopKLocal,
 } from './retrieval';
 import {
+  BUILTIN_ENCODER_VERSION,
+  evaluateTextEncoderShadow,
+  getTextEncoderShadowComparisons,
+  type TextEncoderShadowComparison,
+} from './text-encoder';
+import {
   addReplayExample,
   computeRankingMetrics,
   createCheckpoint,
@@ -227,13 +233,14 @@ export function indexAndScoreFeedV2(
       throw err;
     }
 
-    // 3. Evaluate standalone Two-Tower local retrieval in shadow mode
+    // 3. Evaluate standalone Two-Tower local retrieval + zero-storage built-in text encoder shadow vs MiniLM
     const retrieval = retrieveTopKLocal(params.signals, model.weights, {
       limit: 50,
       isKids: kids,
       embeddings,
     });
     recordRetrievalShadow(pid, externalKeys, retrieval, now);
+    evaluateTextEncoderShadow(pid, params.signals, { isKids: kids, miniLmEmbeddings: embeddings, nowMs: now });
 
     observeRecommendation('recommender-v2', applyLiveOrder ? stageCfg.stage : 'shadow', performance.now() - started);
     return outputRows;
@@ -532,6 +539,7 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
   epochs: number;
   updates: number;
   checkpointId: string;
+  textShadow: TextEncoderShadowComparison;
 } {
   const db = ensureRegistryTables();
   ensureRetrievalTables();
@@ -679,9 +687,10 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
   saveModelV2(priorModel);
   saveModelV2(model);
 
-  // Run an immediate standalone retrieval snapshot with the newly trained Two-Tower weights
+  // Run an immediate standalone retrieval + built-in text encoder shadow comparison vs MiniLM
   const retrieval = retrieveTopKLocal(signals, model.weights, { limit: 50, isKids: kids, embeddings });
   recordRetrievalShadow(pid, new Set<string>(), retrieval, nowMs);
+  const textShadow = evaluateTextEncoderShadow(pid, signals, { isKids: kids, miniLmEmbeddings: embeddings, nowMs });
 
   const ckpt = createCheckpoint(
     pid,
@@ -697,6 +706,7 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
     epochs,
     updates: model.updates,
     checkpointId: ckpt.checkpointId,
+    textShadow,
   };
 }
 
@@ -783,11 +793,17 @@ export function standaloneRecommenderStatus(
     profileId: nameOf.get(r.profileId) || r.profileId,
   }));
 
+  const textEncoderShadow = getTextEncoderShadowComparisons().map(t => ({
+    ...t,
+    profileId: nameOf.get(t.profileId) || t.profileId,
+  }));
+
   return {
     architecture: MODEL_ARCH_V2,
     schemaVersion: MODEL_SCHEMA_VERSION,
     paramCount: TOTAL_V2_PARAMS,
     featureCount: 24,
+    builtInEncoderVersion: BUILTIN_ENCODER_VERSION,
     stageConfig,
     dataset: {
       catalogSize: catalogCount,
@@ -798,6 +814,7 @@ export function standaloneRecommenderStatus(
     },
     models,
     retrievals,
+    textEncoderShadow,
     checkpoints: listCheckpoints(),
   };
 }

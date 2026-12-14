@@ -28,6 +28,8 @@ const {
 } = await import('@/recommender/model-v2');
 const { EMB_IN_DIM, NUM_FEATURES_24 } = await import('@/recommender/types');
 const { indexCatalogItems } = await import('@/recommender/retrieval');
+const { encodeTextBuiltIn384 } = await import('@/recommender/text-encoder');
+const { cosine } = await import('@/lib/recommendation-semantic');
 const { standaloneRecommender } = await import('@/recommender/engine');
 
 test.after(() => {
@@ -289,4 +291,38 @@ test('standalone recommender runs shadow tournament, warm-start, Two-Tower retri
   } finally {
     await app.close();
   }
+});
+
+test('built-in zero-storage text encoder captures plot/genre similarity and shadows MiniLM without duplicating embedding rows', () => {
+  const db = stateDatabase();
+  const beforeRows = Number((db.prepare('SELECT COUNT(*) n FROM recommendation_embeddings').get() as { n: number }).n);
+
+  const crimeA = encodeTextBuiltIn384({
+    title: 'Detective Noir',
+    overview: 'A gritty homicide detective investigates a serial killer across rainy London streets.',
+    genres: ['Crime', 'Thriller'],
+  });
+  const crimeB = encodeTextBuiltIn384({
+    title: 'London Murder Case',
+    overview: 'An investigative detective tracks a serial killer through dark London alleys.',
+    genres: ['Crime', 'Mystery'],
+  });
+  const cartoon = encodeTextBuiltIn384({
+    title: 'Happy Puppies',
+    overview: 'Animated puppies sing colorful songs at a sunny farm festival.',
+    genres: ['Animation', 'Family'],
+  });
+
+  assert.equal(crimeA.length, 384);
+  assert.ok(cosine(crimeA, crimeB) > 0.35, 'similar crime plots should score high similarity');
+  assert.ok(cosine(crimeA, crimeB) > cosine(crimeA, cartoon) + 0.25, 'similar plots must beat unrelated cartoon');
+
+  // Shadow comparison recorded during warm-start / feed scoring must NOT add any rows to recommendation_embeddings
+  const status = standaloneRecommender.status();
+  assert.ok(status.textEncoderShadow.length >= 1, 'text encoder shadow comparison should be recorded');
+  assert.equal(
+    Number((db.prepare('SELECT COUNT(*) n FROM recommendation_embeddings').get() as { n: number }).n),
+    beforeRows,
+    'built-in text encoder must not duplicate MiniLM rows in recommendation_embeddings',
+  );
 });
