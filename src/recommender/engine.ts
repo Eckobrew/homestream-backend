@@ -95,6 +95,7 @@ export function indexAndScoreFeedV2(
     watchedItems?: MediaItem[];
     libraryItems?: MediaItem[];
     isKids?: boolean;
+    evaluateLocal?:boolean;
   },
 ): MediaRowSection[] {
   const started = performance.now();
@@ -124,7 +125,7 @@ export function indexAndScoreFeedV2(
     const { model } = loadProfileModelWithPrior(pid);
     const feedId = randomUUID();
     const exposureDb = observationDatabase();
-    const embeddings = loadLatestEmbeddings();
+    const embeddings = loadLatestEmbeddings(params.evaluateLocal===false?[...allSeen,...params.signals.recentItems.slice(0,80)].map(contentKey):undefined);
     const { centroid: userCentroid, clusters: userClusters } = buildUserTasteVectors(params.signals, embeddings);
 
     const maxFusionScore = Math.max(1e-6, ...params.fusionScores.values());
@@ -245,6 +246,7 @@ export function indexAndScoreFeedV2(
       throw err;
     }
 
+    if(params.evaluateLocal!==false){
     // 3. Evaluate standalone Two-Tower local retrieval + zero-storage built-in text encoder shadow vs MiniLM
     const retrieval = retrieveTopKLocal(params.signals, model.weights, {
       limit: 50,
@@ -254,6 +256,8 @@ export function indexAndScoreFeedV2(
     });
     recordRetrievalShadow(pid, externalKeys, retrieval, now);
     evaluateTextEncoderShadow(pid, params.signals, { isKids: kids, miniLmEmbeddings: embeddings, nowMs: now });
+
+    }
 
     observeRecommendation('recommender-v2', applyLiveOrder ? stageCfg.stage : 'shadow', performance.now() - started);
     return outputRows;

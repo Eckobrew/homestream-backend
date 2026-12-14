@@ -23,7 +23,7 @@ export const systemRecommender={
     const scores=new Map(items.map((item,index)=>[contentKey(item),1/(index+1)]));
     const support=new Map(items.map(item=>[contentKey(item),metadataSimilarity(item,seed?[seed]:[])+evidenceBoost(evidenceFor(contentKey(item)),item,signals)]));
     return standaloneRecommender.indexAndScoreFeed(pid,[{id:`related-${seed?.id||'catalog'}`,title:'Related titles',items}],{
-      signals,fusionScores:scores,metadataSupport:support,
+      signals,fusionScores:scores,metadataSupport:support,evaluateLocal:false,
       fusionSources:new Map(items.map(item=>[contentKey(item),[item.source==='native'?'library':'tmdb_recommendations']])),
     })[0]?.items||[];
   },
