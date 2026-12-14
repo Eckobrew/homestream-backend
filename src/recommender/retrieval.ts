@@ -1,3 +1,7 @@
+import { cachedCatalogCertification, ratingAllowed, nativeCertification } from '@/lib/parental-ratings';
+import { isKids } from '@/lib/parental-store';
+import { readState } from '@/state/database';
+import type { UserProfile } from '@/types';
 import { stateDatabase } from '@/state/database';
 import type { MediaItem } from '@/types';
 import { contentKey, type RecommendationSignals } from '@/lib/recommendation-signals';
@@ -45,13 +49,13 @@ export function ensureRetrievalTables() {
   return db;
 }
 
-const KIDS_SAFE_GENRES = new Set(['animation', 'family', 'kids', 'adventure', 'comedy', 'fantasy']);
-const KIDS_BLOCKED_GENRES = new Set(['horror', 'thriller', 'crime', 'war', 'drama', 'romance', 'mystery']);
-
-function inferKidsSafe(item: MediaItem): boolean {
-  const genres = (item.genres || []).map(g => g.toLowerCase());
-  if (genres.some(g => KIDS_BLOCKED_GENRES.has(g))) return false;
-  return genres.some(g => KIDS_SAFE_GENRES.has(g));
+/** Unknown/expired certification fails closed. Reuses the normal parental rating policy. */
+export function catalogAllowedForProfile(key: string, profileId?: string): boolean {
+  const profile = readState<UserProfile[]>('profiles', []).find(p => p.id === profileId || p.historyUserId === profileId);
+  if (!profile || !isKids(profile)) return false;
+  const match = /^(Movie|Series):(\d+)$/.exec(key);
+  if (!match) return false;
+  return ratingAllowed(cachedCatalogCertification(Number(match[2]), match[1] === 'Movie' ? 'movie' : 'tv'), profile.kidsRating);
 }
 
 /** Index seen MediaItems into the persistent local catalogue so standalone retrieval grows organically. */
@@ -85,6 +89,15 @@ export function indexCatalogItems(items: MediaItem[], nowMs = Date.now()): numbe
     for (const item of items) {
       if (!item.tmdbId || !Number.isSafeInteger(item.tmdbId)) continue;
       const key = contentKey(item);
+      if (item.source === 'native') {
+        const rating = nativeCertification(item.id);
+        if (rating) {
+          cachedCatalogCertification(item.tmdbId, item.type === 'Series' ? 'tv' : 'movie');
+          db.prepare(`INSERT INTO parental_certifications VALUES(?,?,?) ON CONFLICT(content_key)
+            DO UPDATE SET rating=excluded.rating, expires=excluded.expires`)
+            .run(`${item.type === 'Series' ? 'tv' : 'movie'}:${item.tmdbId}`, rating, nowMs + 86400000);
+        }
+      }
       upsert.run(
         key,
         item.tmdbId,
@@ -99,7 +112,7 @@ export function indexCatalogItems(items: MediaItem[], nowMs = Date.now()): numbe
         item.posterUrl || null,
         item.backdropUrl || null,
         item.source === 'native' ? 1 : 0,
-        inferKidsSafe(item) ? 1 : 0,
+        ratingAllowed(cachedCatalogCertification(item.tmdbId, item.type === 'Series' ? 'tv' : 'movie'), 'PG') ? 1 : 0,
         nowMs,
       );
       count++;
@@ -201,6 +214,7 @@ export function retrieveTopKLocal(
   options: {
     limit?: number;
     isKids?: boolean;
+    profileId?: string;
     excludeKeys?: Set<string>;
     towerBlend?: number;
     embeddings?: Map<string, number[]>;
@@ -215,7 +229,7 @@ export function retrieveTopKLocal(
   const catalogRows = db.prepare(`
     SELECT content_key, tmdb_id, media_type, title, year, genres_json, community_rating, is_local, is_kids_safe
     FROM recommender_catalog
-    ${options.isKids ? 'WHERE is_kids_safe = 1' : ''}
+    
   `).all() as Array<{
     content_key: string; tmdb_id: number; media_type: string; title: string;
     year: number | null; genres_json: string; community_rating: number | null;
@@ -234,6 +248,7 @@ export function retrieveTopKLocal(
   const scored: RetrievedCandidate[] = [];
 
   for (const row of catalogRows) {
+    if (options.isKids && !catalogAllowedForProfile(row.content_key, options.profileId)) continue;
     const emb = embeddings.get(row.content_key);
     if (!emb) continue;
     embeddedCount++;

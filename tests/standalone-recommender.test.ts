@@ -326,3 +326,18 @@ test('built-in zero-storage text encoder captures plot/genre similarity and shad
     'built-in text encoder must not duplicate MiniLM rows in recommendation_embeddings',
   );
 });
+
+test('kids local retrieval uses verified per-profile certification, not genres', async () => {
+  const { cachedCatalogCertification } = await import('@/lib/parental-ratings');
+  const { catalogAllowedForProfile } = await import('@/recommender/retrieval');
+  cachedCatalogCertification(991, 'movie');
+  const db = stateDatabase();
+  writeState('profiles', [{ id: 'young', name: 'Young', isKids: true, kidsRating: 'U' }, { id: 'older', name: 'Older', isKids: true, kidsRating: '12' }]);
+  indexCatalogItems([{ id: 'tmdb-movie-991', tmdbId: 991, type: 'Movie', title: 'Adult animation', genres: ['Animation', 'Comedy'], overview: '', posterUrl: '', backdropUrl: '', source: 'tmdb', status: 'not_requested' }]);
+  assert.equal(catalogAllowedForProfile('Movie:991', 'young'), false);
+  db.prepare('INSERT OR REPLACE INTO parental_certifications VALUES(?,?,?)').run('movie:991', '12', Date.now() + 10000);
+  assert.equal(catalogAllowedForProfile('Movie:991', 'young'), false);
+  assert.equal(catalogAllowedForProfile('Movie:991', 'older'), true);
+  db.prepare('UPDATE parental_certifications SET expires=0').run();
+  assert.equal(catalogAllowedForProfile('Movie:991', 'older'), false);
+});

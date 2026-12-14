@@ -3,7 +3,7 @@ import type { MediaItem } from '@/types';
 import { contentKey, type RecommendationSignals } from '@/lib/recommendation-signals';
 import { cosine, tasteGroups } from '@/lib/recommendation-semantic';
 import { EMB_IN_DIM } from './types';
-import { ensureRetrievalTables, loadLatestEmbeddings } from './retrieval';
+import { catalogAllowedForProfile, ensureRetrievalTables, loadLatestEmbeddings } from './retrieval';
 
 const STOPWORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'being', 'but', 'by', 'for', 'from',
@@ -203,7 +203,7 @@ export function evaluateTextEncoderShadow(
   const catalogRows = db.prepare(`
     SELECT content_key, title, overview, genres_json, is_kids_safe
     FROM recommender_catalog
-    ${options.isKids ? 'WHERE is_kids_safe=1' : ''}
+    
   `).all() as Array<{ content_key: string; title: string; overview: string; genres_json: string; is_kids_safe: number }>;
 
   // Build on-the-fly built-in vectors ONLY in memory for titles that have text + MiniLM vectors
@@ -213,6 +213,7 @@ export function evaluateTextEncoderShadow(
 
   for (const [idx, item] of signals.recentItems.slice(0, 120).entries()) {
     const key = contentKey(item);
+    if (options.isKids && !catalogAllowedForProfile(key, profileId)) continue;
     watchedKeys.add(key);
     const mVec = miniLm.get(key);
     if (!mVec) continue;
@@ -228,6 +229,7 @@ export function evaluateTextEncoderShadow(
 
   const sharedCandidates: Array<{ key: string; mVec: number[]; bVec: number[] }> = [];
   for (const row of catalogRows) {
+    if (options.isKids && !catalogAllowedForProfile(row.content_key, profileId)) continue;
     if (watchedKeys.has(row.content_key) || signals.blocked.has(row.content_key)) continue;
     const mVec = miniLm.get(row.content_key);
     if (!mVec) continue;

@@ -1,3 +1,4 @@
+import { stateDatabase } from '@/state/database';
 import { fetch } from '@/upstream';
 import { getServerConfig } from './config';
 import { getNativeItemById } from './native-media';
@@ -24,7 +25,21 @@ export const ratingAllowed = (rating: unknown, ceiling: KidsRating) => {
 const certificates = new Map<string, { rating: string | null; saved: number }>();
 const pending = new Map<string, Promise<string | null>>();
 
+function certificateDatabase() {
+  const db = stateDatabase();
+  db.exec(`CREATE TABLE IF NOT EXISTS parental_certifications (content_key TEXT PRIMARY KEY, rating TEXT, expires INTEGER NOT NULL)`);
+  return db;
+}
+/** Only certifications fetched from the catalogue, never genre guesses or client-provided ratings. */
+export function cachedCatalogCertification(id: number, type: 'movie' | 'tv'): string | null {
+  const row = certificateDatabase().prepare('SELECT rating FROM parental_certifications WHERE content_key=? AND expires>?')
+    .get(`${type}:${id}`, Date.now()) as { rating: string | null } | undefined;
+  return row?.rating ?? null;
+}
 function keep(key: string, rating: string | null) {
+  certificateDatabase().prepare(`INSERT INTO parental_certifications VALUES(?,?,?)
+    ON CONFLICT(content_key) DO UPDATE SET rating=excluded.rating, expires=excluded.expires`)
+    .run(key, rating, Date.now() + (rating ? 86400000 : 300000));
   certificates.delete(key);
   certificates.set(key, { rating, saved: Date.now() });
   while (certificates.size > 1000) certificates.delete(certificates.keys().next().value!);
@@ -36,6 +51,8 @@ export async function catalogCertification(id: number, type: 'movie' | 'tv'): Pr
   const key = `${type}:${id}`;
   const found = certificates.get(key);
   if (found && Date.now() - found.saved < (found.rating ? 86400000 : 300000)) return found.rating;
+  const persisted = cachedCatalogCertification(id, type);
+  if (persisted) return persisted;
   if (pending.has(key)) return pending.get(key)!;
   const task = (async () => {
     const config = getServerConfig();

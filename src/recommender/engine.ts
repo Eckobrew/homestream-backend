@@ -24,6 +24,7 @@ import {
 import { extractFeatures24 } from './features';
 import {
   buildUserTasteVectors,
+  catalogAllowedForProfile,
   ensureRetrievalTables,
   getRetrievalSnapshots,
   harvestCachedCatalogFromProviders,
@@ -103,6 +104,7 @@ export function indexAndScoreFeedV2(
     const pid = (profileId || 'default').trim() || 'default';
     const now = Date.now();
     const kids = params.isKids ?? isKidsProfile(pid);
+    if (kids) rows = rows.map(row => ({ ...row, items: row.items.filter(item => catalogAllowedForProfile(contentKey(item), pid)) }));
 
     // 1. Index all seen items into persistent local catalog
     const allSeen: MediaItem[] = [];
@@ -237,6 +239,7 @@ export function indexAndScoreFeedV2(
     const retrieval = retrieveTopKLocal(params.signals, model.weights, {
       limit: 50,
       isKids: kids,
+      profileId: pid,
       embeddings,
     });
     recordRetrievalShadow(pid, externalKeys, retrieval, now);
@@ -550,7 +553,7 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
   const { harvested: harvestedCatalog, providerSources } = harvestCachedCatalogFromProviders(nowMs);
 
   const signals = recommendationSignals(pid);
-  const watched = signals.recentItems.filter(i => i.tmdbId).slice(0, 350);
+  const watched = signals.recentItems.filter(i => i.tmdbId && (!kids || catalogAllowedForProfile(contentKey(i), pid))).slice(0, 350);
 
   if (watched.length) indexCatalogItems(watched, nowMs);
 
@@ -558,7 +561,7 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
   const negRows = db.prepare(`
     SELECT content_key, tmdb_id, media_type, title, year, genres_json, overview, community_rating, runtime_minutes, original_language, is_local
     FROM recommender_catalog
-    ${kids ? 'WHERE is_kids_safe=1' : ''}
+    
     ORDER BY RANDOM()
     LIMIT 600
   `).all() as Array<Record<string, unknown>>;
@@ -566,6 +569,7 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
   const negItems: MediaItem[] = [];
   for (const r of negRows) {
     const k = String(r.content_key);
+    if (kids && !catalogAllowedForProfile(k, pid)) continue;
     if (watchedKeys.has(k)) continue;
     let genres: string[] = [];
     try { genres = JSON.parse(String(r.genres_json || '[]')); } catch {}
@@ -688,7 +692,7 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now()): {
   saveModelV2(model);
 
   // Run an immediate standalone retrieval + built-in text encoder shadow comparison vs MiniLM
-  const retrieval = retrieveTopKLocal(signals, model.weights, { limit: 50, isKids: kids, embeddings });
+  const retrieval = retrieveTopKLocal(signals, model.weights, { limit: 50, isKids: kids, profileId: pid, embeddings });
   recordRetrievalShadow(pid, new Set<string>(), retrieval, nowMs);
   const textShadow = evaluateTextEncoderShadow(pid, signals, { isKids: kids, miniLmEmbeddings: embeddings, nowMs });
 
@@ -720,7 +724,7 @@ export function previewStandaloneRetrieval(profileId: string, limit = 15): {
   const kids = isKidsProfile(pid);
   const signals = recommendationSignals(pid);
   const { model } = loadProfileModelWithPrior(pid);
-  const result = retrieveTopKLocal(signals, model.weights, { limit, isKids: kids });
+  const result = retrieveTopKLocal(signals, model.weights, { limit, isKids: kids, profileId: pid });
   return { profileId: pid, ...result };
 }
 
