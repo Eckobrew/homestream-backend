@@ -51,3 +51,6 @@ contract/kotlin/build/
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm
+
+# Python deployment helpers
+__pycache__/

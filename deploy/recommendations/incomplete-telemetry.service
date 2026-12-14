@@ -1,0 +1,9 @@
+[Unit]
+Description=HomeStream incomplete filesystem and LVM-thin telemetry
+After=pve-guests.service
+
+[Service]
+Type=oneshot
+# Adapt CT identifiers and pool name to the installation.
+ExecStart=/usr/local/sbin/homestream-incomplete-telemetry --downloads-ct 109 --app-ct 110 --thin-pool pve/data
+TimeoutStartSec=45
