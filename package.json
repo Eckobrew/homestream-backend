@@ -58,5 +58,8 @@
   "optionalDependencies": {
     "@huggingface/tokenizers": "0.2.0",
     "onnxruntime-web": "1.24.3"
+  },
+  "overrides": {
+    "ws": "^8.23.2"
   }
 }
