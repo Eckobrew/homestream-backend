@@ -3478,6 +3478,7 @@ data class MobileGetDiscoveryQuery(
 data class MobileGetDiscoveryResponse(
     @SerialName("apiVersion") val `apiVersion`: Long? = null,
     @SerialName("appName") val `appName`: String? = null,
+    @SerialName("serverId") val `serverId`: String? = null,
     @SerialName("cast") val `cast`: Boolean? = null,
     @SerialName("pairing") val `pairing`: String? = null,
     @SerialName("localPairing") val `localPairing`: Boolean? = null
