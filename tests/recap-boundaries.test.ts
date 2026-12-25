@@ -21,7 +21,9 @@ test('black evidence accepts only complete consecutive metadata from the filter 
 });
 
 test('real dense video detects the start of a sustained black transition and caches complete evidence', async () => {
-  const directory = fs.mkdtempSync(path.join(process.cwd(), '../test-results/recap-video-'));
+  const parent = path.join(process.cwd(), '../test-results');
+  fs.mkdirSync(parent, { recursive: true });
+  const directory = fs.mkdtempSync(path.join(parent, 'recap-video-'));
   const previous = process.env.DATA_DIR;
   process.env.DATA_DIR = directory;
   try {

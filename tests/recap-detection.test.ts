@@ -59,7 +59,9 @@ test('short audio stings require black confirmation and preserve earlier footage
 });
 
 test('recap evidence is cached by sidecar identity and cancellation leaves no complete entry', async () => {
-  const directory = fs.mkdtempSync(path.join(process.cwd(), '../test-results/recap-detection-'));
+  const parent = path.join(process.cwd(), '../test-results');
+  fs.mkdirSync(parent, { recursive: true });
+  const directory = fs.mkdtempSync(path.join(parent, 'recap-detection-'));
   const previous = process.env.DATA_DIR;
   process.env.DATA_DIR = directory;
   try {
@@ -88,7 +90,9 @@ test('recap evidence is cached by sidecar identity and cancellation leaves no co
 });
 
 test('the season pipeline retains recap candidates even when unrelated audio analysis fails', async () => {
-  const directory = fs.mkdtempSync(path.join(process.cwd(), '../test-results/recap-pipeline-'));
+  const parent = path.join(process.cwd(), '../test-results');
+  fs.mkdirSync(parent, { recursive: true });
+  const directory = fs.mkdtempSync(path.join(parent, 'recap-pipeline-'));
   const previous = process.env.DATA_DIR;
   process.env.DATA_DIR = directory;
   const { ensureNativeMediaTables, parseSkipPreviewItems, getNativeSkipSegments } = await import('../src/lib/native-media');

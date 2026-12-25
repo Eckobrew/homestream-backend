@@ -16,7 +16,8 @@ test('copied seek origin uses the real preceding keyframe, rejecting incomplete 
 });
 
 test('real long-GOP seek retains pre-roll and captions must use that earlier source origin', async () => {
-  const dir=fs.mkdtempSync(path.join(process.cwd(),'../test-results/subtitle-copy-seek-'));
+  const parent=path.join(process.cwd(),'../test-results');fs.mkdirSync(parent,{recursive:true});
+  const dir=fs.mkdtempSync(path.join(parent,'subtitle-copy-seek-'));
   const previous=process.env.DATA_DIR; process.env.DATA_DIR=dir;
   let sessionId: string | undefined;
   try {

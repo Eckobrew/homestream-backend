@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { backgroundDatabaseTask } from '../src/lib/background-database';
 import { closeStateDatabases, initializeDatabase, stateDatabase, stateTransaction } from '../src/state/database';
 import { ensureYouTubeTables } from '../src/lib/youtube';
 
 test('failed commits and nested work release the writer without committing partial state', () => {
-  const directory = mkdtempSync(join(process.cwd(), '../test-results/state-transaction-'));
+  const parent = join(process.cwd(), '../test-results');
+  mkdirSync(parent, { recursive: true });
+  const directory = mkdtempSync(join(parent, 'state-transaction-'));
   const db = initializeDatabase(join(directory, 'state.sqlite'));
   const api = initializeDatabase(join(directory, 'state.sqlite'));
   try {
@@ -30,7 +32,9 @@ test('failed commits and nested work release the writer without committing parti
 });
 
 test('worker boundaries release swallowed transactions before awaiting and after async failures', async () => {
-  const directory = mkdtempSync(join(process.cwd(), '../test-results/worker-boundary-'));
+  const parent = join(process.cwd(), '../test-results');
+  mkdirSync(parent, { recursive: true });
+  const directory = mkdtempSync(join(parent, 'worker-boundary-'));
   const previous = process.env.DATA_DIR;
   process.env.DATA_DIR = directory;
   const worker = stateDatabase();
@@ -72,7 +76,9 @@ test('worker boundaries release swallowed transactions before awaiting and after
 });
 
 test('a swallowed legacy migration error cannot retain the database write lock', () => {
-  const directory = mkdtempSync(join(process.cwd(), '../test-results/migration-lock-'));
+  const parent = join(process.cwd(), '../test-results');
+  mkdirSync(parent, { recursive: true });
+  const directory = mkdtempSync(join(parent, 'migration-lock-'));
   const previous = process.env.DATA_DIR;
   process.env.DATA_DIR = directory;
   const worker = stateDatabase();
