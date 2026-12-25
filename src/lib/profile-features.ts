@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { stateDatabase } from '@/state/database';
+import { normalizeMediaLanguage } from './media-language';
 
 export type WatchlistItem = {
   profileId: string;
@@ -135,7 +136,7 @@ export function getProfileMediaPrefs(profileId: string, seriesId?: string): {
   } | undefined;
   const defaults: MediaPrefs = {
     audioLang: base?.audio_lang || undefined,
-    subtitleLang: base?.subtitle_lang || undefined,
+    subtitleLang: normalizeMediaLanguage(base?.subtitle_lang || undefined),
     subtitleMode: (base?.subtitle_mode as MediaPrefs['subtitleMode']) || 'auto',
   };
   let seriesOverride: MediaPrefs | undefined;
@@ -148,7 +149,7 @@ export function getProfileMediaPrefs(profileId: string, seriesId?: string): {
     if (ov) {
       seriesOverride = {
         audioLang: ov.audio_lang || undefined,
-        subtitleLang: ov.subtitle_lang || undefined,
+        subtitleLang: normalizeMediaLanguage(ov.subtitle_lang || undefined),
         subtitleMode: (ov.subtitle_mode as MediaPrefs['subtitleMode']) || undefined,
       };
     }
@@ -163,6 +164,12 @@ export function getProfileMediaPrefs(profileId: string, seriesId?: string): {
 
 export function setProfileMediaPrefs(profileId: string, prefs: MediaPrefs): MediaPrefs {
   ensureProfileFeaturesTables();
+  const previous = getProfileMediaPrefs(profileId).defaults;
+  prefs = {
+    audioLang: prefs.audioLang ?? previous.audioLang,
+    subtitleLang: prefs.subtitleLang ?? previous.subtitleLang,
+    subtitleMode: prefs.subtitleMode ?? previous.subtitleMode,
+  };
   const now = new Date().toISOString();
   const mode = prefs.subtitleMode && ['auto', 'always', 'forced', 'none'].includes(prefs.subtitleMode)
     ? prefs.subtitleMode
@@ -175,12 +182,18 @@ export function setProfileMediaPrefs(profileId: string, prefs: MediaPrefs): Medi
       subtitle_lang = excluded.subtitle_lang,
       subtitle_mode = excluded.subtitle_mode,
       updated_at = excluded.updated_at
-  `).run(profileId, prefs.audioLang?.trim() || null, prefs.subtitleLang?.trim() || null, mode, now);
+  `).run(profileId, prefs.audioLang?.trim() || null, normalizeMediaLanguage(prefs.subtitleLang) || null, mode, now);
   return getProfileMediaPrefs(profileId).defaults;
 }
 
 export function setProfileSeriesOverride(profileId: string, seriesId: string, prefs: MediaPrefs): MediaPrefs {
   ensureProfileFeaturesTables();
+  const previous = getProfileMediaPrefs(profileId, seriesId).seriesOverride;
+  prefs = {
+    audioLang: prefs.audioLang ?? previous?.audioLang,
+    subtitleLang: prefs.subtitleLang ?? previous?.subtitleLang,
+    subtitleMode: prefs.subtitleMode ?? previous?.subtitleMode,
+  };
   const now = new Date().toISOString();
   const mode = prefs.subtitleMode && ['auto', 'always', 'forced', 'none'].includes(prefs.subtitleMode)
     ? prefs.subtitleMode
@@ -193,7 +206,7 @@ export function setProfileSeriesOverride(profileId: string, seriesId: string, pr
       subtitle_lang = excluded.subtitle_lang,
       subtitle_mode = excluded.subtitle_mode,
       updated_at = excluded.updated_at
-  `).run(profileId, seriesId, prefs.audioLang?.trim() || null, prefs.subtitleLang?.trim() || null, mode, now);
+  `).run(profileId, seriesId, prefs.audioLang?.trim() || null, normalizeMediaLanguage(prefs.subtitleLang) || null, mode, now);
   return getProfileMediaPrefs(profileId, seriesId).seriesOverride || {};
 }
 

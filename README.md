@@ -7,7 +7,7 @@ Part of the [HomeStream](https://github.com/Eckobrew/homestream) platform.
 ## Key Capabilities
 
 - **Native Media Engine** (`src/lib/native-media.ts`): Scans `/movies` and `/tv`, reconciles disk removals, matches TMDB metadata/certifications/episode titles, detects multi-version files, and generates keyframe-only Trickplay VTT sprite sheets (`-skip_frame nokey`).
-- **FFmpeg HLS Transcoding** (`src/lib/native-transcode.ts`): Hardware-accelerated `h264_vaapi` encoding in CQP mode (`-rc_mode CQP -qp 21`) with software fallback, PGS/VobSub bitmap subtitle burn-in, and active playback keepalive via `/api/playback/progress`.
+- **FFmpeg HLS Transcoding** (`src/lib/native-transcode.ts`): Hardware-accelerated `h264_vaapi` encoding in CQP mode (`-rc_mode CQP -qp 21`) with software fallback, selectable text subtitles, and session-owned playback keepalive and cleanup via `/api/playback/progress`.
 - **Integrations**:
   - **TMDB** for metadata, episode names, age ratings, related titles and keyword/people discovery.
   - **Trakt** for optional public related-title and trending suggestions. Configure the Client ID under Admin → Integrations (or `TRAKT_CLIENT_ID`); no Client Secret or account/history sync is required. HomeStream uses Trakt but is not endorsed or certified by Trakt.

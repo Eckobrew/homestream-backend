@@ -9,6 +9,7 @@ import { negotiateNativePlayback } from '@/lib/native-transcode';
 
 async function handleGET(request: HttpRequest) {
   const { searchParams } = new URL(request.url);
+  if (searchParams.has('burnSubtitleIndex')) return HttpResponse.json({ error: 'Burn-in subtitles are no longer supported. Select a text subtitle track.' }, { status: 400 });
   const itemId = searchParams.get('itemId');
   const canPlayHevc = searchParams.get('canPlayHevc') === 'true';
   const forceTranscode = searchParams.get('forceTranscode') === 'true';
@@ -19,6 +20,9 @@ async function handleGET(request: HttpRequest) {
   if (!itemId || !/^[a-zA-Z0-9_-]{1,128}$/.test(itemId) || (startTimeTicks !== undefined && (!Number.isSafeInteger(startTimeTicks) || startTimeTicks < 0))) {
     return HttpResponse.json({ error: 'itemId is required' }, { status: 400 });
   }
+
+  const owner = searchParams.get('playbackSessionId');
+  if (owner !== null && !/^[a-zA-Z0-9_-]{1,128}$/.test(owner)) return HttpResponse.json({ error: 'Invalid playback session' }, { status: 400 });
 
   const nativeTv = searchParams.get('receiver') === 'native-tv';
   const cast = searchParams.get('receiver') === 'cast';
@@ -91,17 +95,16 @@ async function handleGET(request: HttpRequest) {
   const audioCodecs = (searchParams.get('audioCodecs') ?? 'aac,mp3').split(',').filter(codec => ['aac', 'mp3', 'opus', 'flac', 'vorbis', 'ac3', 'eac3', 'dts'].includes(codec));
 
   const rawAudio = searchParams.get('audioIndex');
-  const rawBurn = searchParams.get('burnSubtitleIndex');
   const rawMaxWidth = searchParams.get('maxWidth');
   const rawMaxHeight = searchParams.get('maxHeight');
   const parsedAudio = rawAudio !== null && /^\d+$/.test(rawAudio) ? Number(rawAudio) : undefined;
-  const parsedBurn = rawBurn !== null && /^\d+$/.test(rawBurn) ? Number(rawBurn) : undefined;
   const parsedMaxWidth = rawMaxWidth !== null && /^\d+$/.test(rawMaxWidth) && Number(rawMaxWidth) > 0 ? Number(rawMaxWidth) : undefined;
   const parsedMaxHeight = rawMaxHeight !== null && /^\d+$/.test(rawMaxHeight) && Number(rawMaxHeight) > 0 ? Number(rawMaxHeight) : undefined;
 
   const nativeResult = await negotiateNativePlayback(itemId, profileId, {
     versionId: searchParams.get('versionId') || undefined,
     forceTranscode,
+    playbackSessionId: searchParams.get('playbackSessionId') || undefined,
     receiver,
     videoCodecs,
     videoCapabilities: tvCapabilities.length ? tvCapabilities : undefined,
@@ -109,7 +112,6 @@ async function handleGET(request: HttpRequest) {
     maxWidth: parsedMaxWidth,
     maxHeight: parsedMaxHeight,
     audioIndex: parsedAudio,
-    burnSubtitleIndex: parsedBurn,
     startSeconds: startTimeTicks && startTimeTicks > 0 ? Math.floor(startTimeTicks / 10_000_000) : undefined,
   });
 

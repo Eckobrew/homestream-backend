@@ -6,6 +6,7 @@ import { HttpRequest, HttpResponse } from '@/http';
 import { getHomeflixProfiles } from './profiles';
 import { kidsPolicyRevision, isKids, KIDS_LIMITS } from './parental-store';
 import { UserProfile } from '@/types';
+import { withParentalProfile } from './parental-runtime';
 
 type Ticket = { url: string; profile: string; user: string; revision: string; expires: number; kind: 'image' | 'stream'; age: number; device?: string };
 const artworkTickets = new Map<string, { url: string; expires: number }>();
@@ -94,6 +95,13 @@ export async function parentalResource(request: HttpRequest): Promise<Response> 
     const isInternalNative =
       target.pathname === '/api/native/stream' ||
       target.pathname === '/api/mobile/v1/native/stream';
+    // A playback-metadata fallback may carry the resume offset outside the
+    // resource ticket. Preserve an already signed offset instead of applying it twice.
+    const subtitleOffset = request.nextUrl.searchParams.get('subtitleStartTicks');
+    if (isInternalNative && target.searchParams.has('subtitle') && !target.searchParams.has('subtitleStartTicks') && subtitleOffset !== null) {
+      if (!/^\d+$/.test(subtitleOffset) || !Number.isSafeInteger(Number(subtitleOffset))) throw new Error('Invalid subtitle offset');
+      target.searchParams.set('subtitleStartTicks', subtitleOffset);
+    }
     const isInternalStream =
       isInternalNative ||
       (ticket.kind === 'stream' &&
@@ -115,7 +123,20 @@ export async function parentalResource(request: HttpRequest): Promise<Response> 
       : target;
     const range = request.headers.get('range');
     if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
-    const response = await fetch(fetchTarget, {
+    // The ticket has already authenticated the profile/device above. Dispatch
+    // native resources in that validated context: an anonymous loopback HTTP
+    // request loses it and can be rejected by the legacy route's auth gate.
+    const response = isInternalNative ? await withParentalProfile(profile, async () => {
+      const { guardKidsRequest } = await import('./parental-controls');
+      const native = await import('../services/native/stream/handler');
+      const url = new URL(target);
+      url.searchParams.set('userId', ticket.user);
+      const internal = new HttpRequest(url, {
+        method: request.method === 'HEAD' ? 'HEAD' : 'GET', headers, signal: request.signal,
+      });
+      await guardKidsRequest(internal, profile);
+      return native.GET(internal);
+    }, ticket.device || '') : await fetch(fetchTarget, {
       method: request.method === 'HEAD' ? 'HEAD' : 'GET',
       headers,
       redirect: 'error',

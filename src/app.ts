@@ -4,6 +4,9 @@ import { runUpstreamContext, dependencyHealth, upstreamMetrics } from './upstrea
 import { conversionMetrics } from './media/conversions';
 import { stateDatabase } from './state/database';
 import { shutdownConversions } from './media/conversions';
+import { shutdownNativeStreams } from './lib/native-transcode';
+import { withPlaybackRequestCleanup } from './lib/playback-cleanup';
+import { shutdownIntroDetection } from './lib/intro-fingerprints';
 import Fastify from 'fastify';
 import { Readable } from 'node:stream';
 import { HttpRequest, HttpResponse } from './http';
@@ -21,7 +24,7 @@ import openapi from '../contract/openapi.json';
 type Handler = (request: HttpRequest, context: { params: Promise<Record<string, string | string[]>> }) => Promise<Response> | Response;
 export function createApp() {
   // Disable automatic request logs: URLs may contain signed playback credentials.
-  const app = Fastify({ logger: false, exposeHeadRoutes: false, bodyLimit: 50 * 1024 * 1024, requestTimeout: 60000 });
+  const app = Fastify({ logger: false, forceCloseConnections: true, exposeHeadRoutes: false, bodyLimit: 50 * 1024 * 1024, requestTimeout: 60000 });
   const apiMetrics = { requests: 0, errors: 0, totalDurationMs: 0 };
   app.addHook('onRequest', async (request, reply) => { reply.header('x-request-id', randomUUID()); apiMetrics.requests++; (request as unknown as { started: number }).started = Date.now(); });
   app.addHook('onResponse', async (request, reply) => { apiMetrics.totalDurationMs += Date.now() - (request as unknown as { started: number }).started; if (reply.statusCode >= 500) apiMetrics.errors++; });
@@ -29,7 +32,7 @@ export function createApp() {
   const allowProxyPairing = process.env.HOMESTREAM_ALLOW_PROXY_PAIRING === 'true';
   // Validate proxy configuration before listening.
   resolvePeer('127.0.0.1', new Headers(), trustedProxies);
-  app.addHook('preClose', async () => { shutdownConversions(); });
+  app.addHook('preClose', async () => { await shutdownIntroDetection(); shutdownConversions(); await shutdownNativeStreams(); });
   app.removeAllContentTypeParsers();
   app.addContentTypeParser('*', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
   app.get('/health/live', async () => ({ status: 'ok', service: 'homestream-backend' }));
@@ -83,7 +86,10 @@ export function createApp() {
             if (typeof params['*'] === 'string') params.path = params['*'].split('/');
             const handler = service[incoming.method === 'HEAD' && !service.HEAD ? 'GET' : incoming.method] as Handler;
             // Use effective request context after authorization rewrites.
-            return runRequest(authorized, peer, () => handler(authorized, { params: Promise.resolve(params) }));
+            return withPlaybackRequestCleanup(
+              async () => runRequest(authorized, peer, () => handler(authorized, { params: Promise.resolve(params) })),
+              authorized.signal,
+            );
           }));
           reply.code(response.status);
           for (const [name, value] of response.headers) if (name !== 'set-cookie') reply.header(name, value);

@@ -1,5 +1,5 @@
 import { exposure } from '@/recommender/observations';
-import { stateDatabase } from '@/state/database';
+import { stateDatabase, stateTransaction } from '@/state/database';
 import type { MediaRowSection } from '@/types';
 import { candidateKey, type SuggestionSource } from './recommendation-fusion';
 const initialized = new WeakSet<ReturnType<typeof stateDatabase>>();
@@ -25,14 +25,12 @@ export function rememberCandidateSources(profile: string, rows: MediaRowSection[
   db.prepare('DELETE FROM recommendation_source_outcomes WHERE updated_at<?').run(now - 90 * 86400000);
   const insert = db.prepare(`INSERT INTO recommendation_candidates VALUES(?,?,?,?,?) ON CONFLICT(profile_id,row_id,content_key)
     DO UPDATE SET sources_json=excluded.sources_json,created_at=excluded.created_at`);
-  db.exec('SAVEPOINT candidate_sources');
-  try {
+  stateTransaction(db, () => {
     for (const row of rows) for (const item of row.items) {
       const key = candidateKey(item), evidence = sources.get(key);
       if (evidence?.length) insert.run(profile, row.id, key, JSON.stringify(evidence), now);
     }
-    db.exec('RELEASE candidate_sources');
-  } catch (error) { db.exec('ROLLBACK TO candidate_sources; RELEASE candidate_sources'); throw error; }
+  });
 }
 export function recordSourceOutcome(profile: string, key: string, origin: { id: string; rowId: string }, event: string, seconds: number) {
   const db = database();

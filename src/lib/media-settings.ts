@@ -28,6 +28,7 @@ export interface MediaEngineSettings {
   hdrToneMapping: boolean;
   allowDirectPlay: boolean;
   allowDirectStream: boolean;
+  /** Legacy configuration field; burn-in playback is removed and this stays false. */
   burnInImageSubtitles: boolean;
   transcodeIdleTimeoutSeconds: number;
   hlsSegmentSeconds: number;
@@ -82,7 +83,7 @@ export const DEFAULT_MEDIA_ENGINE_SETTINGS: MediaEngineSettings = {
   hdrToneMapping: true,
   allowDirectPlay: true,
   allowDirectStream: true,
-  burnInImageSubtitles: true,
+  burnInImageSubtitles: false,
   transcodeIdleTimeoutSeconds: 120,
   hlsSegmentSeconds: 4,
   enableSkipIntroCredits: true,
@@ -113,6 +114,7 @@ export function getMediaEngineSettings(): MediaEngineSettings {
     ...DEFAULT_MEDIA_ENGINE_SETTINGS,
     ...stored,
     mediaEngine: 'native',
+    burnInImageSubtitles: false,
     libraries: Array.isArray(stored.libraries)
       ? stored.libraries
       : DEFAULT_LIBRARIES,
@@ -125,6 +127,7 @@ export function saveMediaEngineSettings(patch: Partial<MediaEngineSettings>): Me
     ...current,
     ...patch,
     mediaEngine: 'native',
+    burnInImageSubtitles: false,
     libraries: Array.isArray(patch.libraries) ? patch.libraries : current.libraries,
     maxConcurrentTranscodes: Math.max(1, Math.min(32, Math.floor(Number(patch.maxConcurrentTranscodes ?? current.maxConcurrentTranscodes) || 2))),
     maxTranscodeBitrateMbps: Math.max(0, Math.min(200, Number(patch.maxTranscodeBitrateMbps ?? current.maxTranscodeBitrateMbps) || 0)),

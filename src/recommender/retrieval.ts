@@ -5,7 +5,7 @@ import { cachedCatalogCertification, ratingAllowed, nativeCertification } from '
 import { isKids } from '@/lib/parental-store';
 import { readState } from '@/state/database';
 import type { UserProfile } from '@/types';
-import { stateDatabase } from '@/state/database';
+import { stateDatabase, stateTransaction } from '@/state/database';
 import type { MediaItem } from '@/types';
 import { contentKey, type RecommendationSignals } from '@/lib/recommendation-signals';
 import { cosine, tasteGroups } from '@/lib/recommendation-semantic';
@@ -90,8 +90,7 @@ export function indexCatalogItems(items: MediaItem[], nowMs = Date.now()): numbe
   `);
 
   let count = 0;
-  db.exec('SAVEPOINT catalog_idx');
-  try {
+  stateTransaction(db, () => {
     for (const item of items) {
       if (!item.tmdbId || !Number.isSafeInteger(item.tmdbId)) continue;
       const key = contentKey(item);
@@ -128,11 +127,7 @@ export function indexCatalogItems(items: MediaItem[], nowMs = Date.now()): numbe
         .run(JSON.stringify(keywords),text?createHash('sha256').update(text).digest('hex'):null,key);
       count++;
     }
-    db.exec('RELEASE catalog_idx');
-  } catch (err) {
-    db.exec('ROLLBACK TO catalog_idx; RELEASE catalog_idx');
-    throw err;
-  }
+    });
   return count;
 }
 

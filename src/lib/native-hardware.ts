@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { HwAccelMode } from './media-settings';
@@ -21,6 +22,15 @@ export function hardwareDeviceArgs(encoder: string, vaapiDevice: string): string
 
 export function hardwareVideoFilters(encoder: string): string[] {
   return encoder === hardwareEncoders.vaapi ? ['format=nv12', 'hwupload'] : [];
+}
+
+/** Use bitrate-based modes when a maximum bitrate is configured. CQP/ICQ ignore VBV caps. */
+export function hardwareRateControlArgs(encoder: string, maxMbps: number): string[] {
+  const target = `${Math.max(0.1, maxMbps * 0.8)}M`;
+  if (encoder === 'h264_vaapi') return ['-rc_mode', 'VBR', '-b:v', target];
+  if (encoder === 'h264_nvenc') return ['-rc', 'vbr', '-cq', '21', '-b:v', target];
+  if (encoder === 'h264_qsv' || encoder === 'h264_videotoolbox') return ['-b:v', target];
+  return [];
 }
 
 const cache = new Map<string, { expires: number; result: Promise<HardwareMode[]> }>();
@@ -70,10 +80,19 @@ export async function prepareHardwareEncoding(args: string[], settings: import('
   const output = result.pop()!;
   const filters = [videoFilter, ...hardwareVideoFilters(encoder)].filter(Boolean);
   if (filters.length) result.push('-vf', filters.join(','));
-  if (mode === 'vaapi') result.push('-rc_mode', 'CQP', '-qp', '21');
-  else if (mode === 'nvenc') result.push('-cq', '21');
-  else if (mode === 'qsv') result.push('-global_quality', '21');
-  else result.push('-b:v', `${settings.maxTranscodeBitrateMbps || 20}M`);
+  result.push(...hardwareRateControlArgs(encoder, settings.maxTranscodeBitrateMbps || 20));
   result.push('-maxrate', `${settings.maxTranscodeBitrateMbps || 20}M`, '-bufsize', `${(settings.maxTranscodeBitrateMbps || 20) * 2}M`, output);
+  return result;
+}
+
+let fontStatus: { expires: number; result: Promise<{ ready: boolean; font?: string }> } | undefined;
+export function getNativeSubtitleFontStatus(): Promise<{ ready: boolean; font?: string }> {
+  if (fontStatus && fontStatus.expires > Date.now()) return fontStatus.result;
+  const result = run('fc-match', ['--format', '%{family}\n%{file}', 'sans-serif'], { timeout: 4000, maxBuffer: 8192 })
+    .then(({ stdout }) => {
+      const [font, file] = stdout.trim().split('\n');
+      return { ready: Boolean(file && fs.existsSync(file)), font };
+    }).catch(() => ({ ready: false }));
+  fontStatus = { expires: Date.now() + 60000, result };
   return result;
 }

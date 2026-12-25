@@ -1,4 +1,4 @@
-import { readState, stateDatabase } from '@/state/database';
+import { readState, stateDatabase, stateTransaction } from '@/state/database';
 import type { MediaItem, MediaRowSection } from '@/types';
 import type { RecommendationOrigin, RecommendationSignals } from './recommendation-signals';
 import { candidateKey } from './recommendation-fusion';
@@ -233,8 +233,7 @@ export function rememberOnlineCandidates(
         features_json=excluded.features_json, baseline_rank=excluded.baseline_rank, online_rank=excluded.online_rank,
         baseline_prob=excluded.baseline_prob, online_prob=excluded.online_prob, created_at=excluded.created_at`);
 
-    db.exec('SAVEPOINT online_candidates');
-    try {
+    stateTransaction(db, () => {
       for (const row of rows) {
         if (!row.items.length) continue;
         const scored = row.items.map((item, baselineIdx) => {
@@ -264,11 +263,7 @@ export function rememberOnlineCandidates(
           );
         }
       }
-      db.exec('RELEASE online_candidates');
-    } catch (error) {
-      db.exec('ROLLBACK TO online_candidates; RELEASE online_candidates');
-      throw error;
-    }
+    });
     observeRecommendation('online-ranker', 'shadow', performance.now() - started);
   } catch {
     observeRecommendation('online-ranker', 'failed', performance.now() - started);

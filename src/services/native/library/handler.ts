@@ -18,6 +18,7 @@ import {
   repairNativeLibraryHealth,
   scanNativeLibraries,
   setManualSkipSegments,
+  importNativeSkipSegments,
   startTrickplayBackfill,
 } from '@/lib/native-media';
 import {
@@ -34,15 +35,16 @@ import {
   listIntroPreviews,
   startIntroDetectionJob,
 } from '@/lib/intro-detection';
-import { listActiveNativeStreams, stopNativeStreamSession } from '@/lib/native-transcode';
+import { listActiveNativeStreams, stopNativeStreamSession, getNativeTranscodeLifecycle } from '@/lib/native-transcode';
 import { isRequestLocalOrTailscale } from '@/lib/network';
 import { readSession } from '@/lib/session';
-import { getNativeHardwareAcceleration } from '@/lib/native-hardware';
+import { getNativeSubtitleFontStatus, getNativeHardwareAcceleration } from '@/lib/native-hardware';
 import { resolveProfileId } from '@/lib/profiles';
 
 export async function GET(request: HttpRequest) {
   const { searchParams } = request.nextUrl;
   const view = searchParams.get('view') || 'overview';
+  if (view === 'streams') return HttpResponse.json({ streams: listActiveNativeStreams(), lifecycle: getNativeTranscodeLifecycle() });
   const rawProfileId = searchParams.get('profileId') || searchParams.get('userId') || request.cookies.get('homeflix_profile_id')?.value || undefined;
   const profileId = rawProfileId ? await resolveProfileId(rawProfileId) : undefined;
   const settings = getMediaEngineSettings();
@@ -54,12 +56,6 @@ export async function GET(request: HttpRequest) {
   if (view === 'stats') {
     return HttpResponse.json({
       stats: getNativeWatchStats(profileId),
-    });
-  }
-
-  if (view === 'streams') {
-    return HttpResponse.json({
-      streams: listActiveNativeStreams(),
     });
   }
 
@@ -87,11 +83,13 @@ export async function GET(request: HttpRequest) {
   return HttpResponse.json({
     settings,
     hardwareAcceleration: await getNativeHardwareAcceleration(settings.vaapiDevice),
+    subtitleRenderer: await getNativeSubtitleFontStatus(),
     scanStatus: getNativeScanStatus(),
     trickplayBackfill: getTrickplayBackfillStatus(),
     items: listNativeLibraryItems({ type, unmatchedOnly, limit, offset }),
     adminFiles: listNativeFilesForAdmin(),
     activeStreams: listActiveNativeStreams(),
+    lifecycle: getNativeTranscodeLifecycle(),
     stats: getNativeWatchStats(profileId),
     health: getNativeLibraryHealth(),
     cacheStats: getMediaCacheStats(),
@@ -244,10 +242,15 @@ export async function POST(request: HttpRequest) {
 
   const adminActions = new Set([
     'repairHealth', 'pruneCaches', 'introDetectionStart', 'introPreviewApprove',
-    'introPreviewDismiss', 'backupCreate', 'backupVerify', 'backupSchedule',
+    'introPreviewDismiss', 'importSkipSegments', 'backupCreate', 'backupVerify', 'backupSchedule',
   ]);
   if (adminActions.has(action) && !(await isAdminAuthorized(request))) {
     return HttpResponse.json({ error: 'Administrator access required' }, { status: 403 });
+  }
+
+  if (action === 'importSkipSegments') {
+    try { return HttpResponse.json({success:true,imported:importNativeSkipSegments(body.items)}); }
+    catch (error) { return HttpResponse.json({error:error instanceof Error ? error.message : 'Invalid timestamp import'}, {status:400}); }
   }
 
   if (action === 'repairHealth') {
@@ -266,7 +269,9 @@ export async function POST(request: HttpRequest) {
 
   if (action === 'introDetectionStart') {
     const seriesId = typeof body.seriesId === 'string' && body.seriesId.trim() ? body.seriesId.trim() : undefined;
-    const res = startIntroDetectionJob(seriesId);
+    const seasonNumber = body.seasonNumber === undefined ? undefined : Number(body.seasonNumber);
+    if (seasonNumber !== undefined && (!Number.isInteger(seasonNumber) || seasonNumber < 0)) return HttpResponse.json({ error: 'Invalid seasonNumber' }, { status: 400 });
+    const res = startIntroDetectionJob(seriesId, { seasonNumber, force: true });
     return HttpResponse.json({ success: true, ...res });
   }
 
@@ -277,7 +282,9 @@ export async function POST(request: HttpRequest) {
     if (!fileId || !Number.isFinite(startSeconds) || !Number.isFinite(endSeconds) || endSeconds <= startSeconds) {
       return HttpResponse.json({ error: 'fileId and valid startSeconds < endSeconds required' }, { status: 400 });
     }
-    const ok = approveIntroPreview(fileId, startSeconds, endSeconds);
+    const type = body.type;
+    if (type !== undefined && !['intro','recap','credits'].includes(String(type))) return HttpResponse.json({error:'Invalid segment type'},{status:400});
+    const ok = approveIntroPreview(fileId, startSeconds, endSeconds, type as 'intro' | 'recap' | 'credits' | undefined);
     return HttpResponse.json({ success: ok, introPreviews: listIntroPreviews() });
   }
 

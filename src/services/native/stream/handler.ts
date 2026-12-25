@@ -1,3 +1,4 @@
+import { offsetSubtitleVtt } from '@/lib/subtitle-vtt';
 import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
@@ -5,11 +6,14 @@ import { HttpRequest, HttpResponse } from '@/http';
 import { streamLocalFile } from '@/media/local-file';
 import { getMediaEngineSettings } from '@/lib/media-settings';
 import { withParentalControls } from '@/lib/parental-controls';
+import { onPlaybackRequestFailure } from '@/lib/playback-cleanup';
 import {
+  activateNativeTranscodeSession,
   extractNativeSubtitleVtt,
   getNativeTranscodeSession,
   prepareOfflineMp4,
   resolveNativeFileByItemOrFileId,
+  stopNativeStreamSession,
 } from '@/lib/native-transcode';
 
 function mimeForFile(filePath: string): string {
@@ -66,27 +70,23 @@ async function handleGET(request: HttpRequest) {
     if (!fileRow) return HttpResponse.json({ error: 'Subtitle source not found' }, { status: 404 });
     const idxParam = searchParams.get('index');
     const sidecar = searchParams.get('sidecar') || undefined;
-    // Race uncached ffmpeg extraction against a short deadline so mobile/web players do not stall startup.
-    const extractPromise = extractNativeSubtitleVtt(
+    // Players may fetch a track only once. Wait for cues instead of returning
+    // an empty successful VTT while extraction continues in the background.
+    const vtt = await extractNativeSubtitleVtt(
       fileRow,
       idxParam !== null ? Number(idxParam) : undefined,
       sidecar
     );
-    const vtt = await Promise.race([
-      extractPromise.then((res) => ({ kind: 'done' as const, vtt: res })),
-      new Promise<{ kind: 'pending' }>((resolve) => setTimeout(() => resolve({ kind: 'pending' }), 1500)),
-    ]);
-    if (vtt.kind === 'pending') {
-      void extractPromise.catch(() => {});
-      return new HttpResponse('WEBVTT\n\n', {
-        status: 200,
-        headers: { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'no-store' },
-      });
-    }
-    if (!vtt.vtt) return HttpResponse.json({ error: 'Subtitle track not found' }, { status: 404 });
-    return new HttpResponse(vtt.vtt, {
+    if (!vtt) return HttpResponse.json({ error: 'Subtitle track not found' }, { status: 404 });
+    const subtitleOffset = Number(searchParams.get('subtitleStartTicks') || 0);
+    if (!Number.isSafeInteger(subtitleOffset) || subtitleOffset < 0) return HttpResponse.json({ error: 'Invalid subtitle offset' }, { status: 400 });
+    return new HttpResponse(offsetSubtitleVtt(vtt, subtitleOffset / 10000000), {
       status: 200,
-      headers: { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'public, max-age=3600' },
+      headers: {
+        'Content-Type': 'text/vtt; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600',
+        'Access-Control-Allow-Origin': '*',
+      },
     });
   }
 
@@ -95,6 +95,10 @@ async function handleGET(request: HttpRequest) {
   if (hlsSessionId) {
     const sess = getNativeTranscodeSession(hlsSessionId);
     if (!sess) return HttpResponse.json({ error: 'Transcode session expired' }, { status: 404 });
+    // Preserve seek cancellations and retryable segment waits; retire terminal failures.
+    onPlaybackRequestFailure(failure => {
+      if (sess.startupFailed || (failure instanceof Error && failure.name !== 'AbortError')) stopNativeStreamSession(sess.id, 'stream-failed');
+    });
     const asset = path.basename(searchParams.get('segment') || 'master.m3u8');
     const full = path.join(sess.dir, asset);
     const deadline = Date.now() + 20_000;
@@ -103,8 +107,8 @@ async function handleGET(request: HttpRequest) {
       if (!asset.endsWith('.m3u8') && sess.process && sess.process.exitCode !== null) break;
       await new Promise((r) => setTimeout(r, 100));
     }
-    if (sess.startupFailed) return HttpResponse.json({ error: 'Native transcoding failed to start' }, { status: 503 });
-    if (!fs.existsSync(full)) return HttpResponse.json({ error: 'Segment not ready' }, { status: 404 });
+    if (sess.startupFailed) return HttpResponse.json({ error: 'Native transcoding failed to start' }, { status: 503, headers: { 'Retry-After': '2' } });
+    if (!fs.existsSync(full)) return HttpResponse.json({ error: 'Segment not ready' }, { status: 503, headers: { 'Retry-After': '2' } });
     if (asset.endsWith('.m3u8')) {
       let text = fs.readFileSync(full, 'utf8').replace(
         /^(seg_\d+\.(?:ts|m4s))$/gm,
@@ -121,6 +125,7 @@ async function handleGET(request: HttpRequest) {
     }
     const headers = { 'Content-Type': mimeForFile(full), 'Content-Length': String(fs.statSync(full).size) };
     if (request.method === 'HEAD') return new HttpResponse(null, { status: 200, headers });
+    activateNativeTranscodeSession(sess);
     const stream = fs.createReadStream(full);
     return new HttpResponse(Readable.toWeb(stream) as ReadableStream, {
       status: 200,

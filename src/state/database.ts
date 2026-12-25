@@ -7,18 +7,62 @@ export function dataDirectory() { return path.resolve(process.env.DATA_DIR || pa
 export const deviceHash = (token: string) => createHash('sha256').update(token).digest('hex');
 const legacyFiles = ['config.json', 'profiles.json', 'devices.json', 'parental-controls.json'];
 const connections = new Map<string, DatabaseSync>();
+let nextTransaction = 0;
+
+/** All state writes finish synchronously, including nested callers and failed commits. */
+export function stateTransaction<T>(db: DatabaseSync, action: () => T): T {
+  const nested = db.isTransaction;
+  const savepoint = `state_${++nextTransaction}`;
+  db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
+  try {
+    const result = action();
+    if (result && typeof (result as { then?: unknown }).then === 'function') {
+      // Observe rejection too: an accidentally async callback must not crash the process.
+      void Promise.resolve(result).catch(() => {});
+      throw new Error('State transactions must be synchronous');
+    }
+    db.exec(nested ? `RELEASE ${savepoint}` : 'COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      if (db.isTransaction) db.exec(nested ? `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}` : 'ROLLBACK');
+    } catch {
+      // A broken rollback must never leave this process holding the writer lock.
+      for (const [file, connection] of connections) if (connection === db) connections.delete(file);
+      db.close();
+    }
+    throw error;
+  }
+}
+
+/** Worker-only boundary: swallowed errors must not leave a transaction across an await. */
+export function assertStateTransactionsClosed(stage: string): void {
+  let unfinished = false;
+  for (const db of connections.values()) {
+    if (!db.isTransaction) continue;
+    unfinished = true;
+    try { db.exec('ROLLBACK'); }
+    catch { closeStateDatabases(); break; }
+  }
+  if (unfinished) throw new Error(`Unfinished state transaction after ${stage}`);
+}
 export function initializeDatabase(file: string) {
   const db = new DatabaseSync(file);
-  db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
-  const version = Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
-  if (version !== 0 && version !== 1) { db.close(); throw new Error('Unsupported state database version'); }
-  if (version === 0) db.exec(`BEGIN IMMEDIATE;
-    CREATE TABLE documents (kind TEXT PRIMARY KEY CHECK(kind IN ('config','profiles','parental')), value TEXT NOT NULL CHECK(json_valid(value)));
-    CREATE TABLE devices (credential_hash TEXT PRIMARY KEY, value TEXT NOT NULL CHECK(json_valid(value)));
-    CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-    PRAGMA user_version=1; COMMIT;`);
-  fs.chmodSync(file, 0o600);
-  return db;
+  try {
+    db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+    // The API and recommendation worker share this local database. Readers must
+    // not prevent playback progress writes while background work is running.
+    db.exec('PRAGMA journal_mode=WAL;');
+    const version = Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+    if (version !== 0 && version !== 1) { db.close(); throw new Error('Unsupported state database version'); }
+    if (version === 0) stateTransaction(db, () => db.exec(`
+      CREATE TABLE documents (kind TEXT PRIMARY KEY CHECK(kind IN ('config','profiles','parental')), value TEXT NOT NULL CHECK(json_valid(value)));
+      CREATE TABLE devices (credential_hash TEXT PRIMARY KEY, value TEXT NOT NULL CHECK(json_valid(value)));
+      CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+      PRAGMA user_version=1;`));
+    fs.chmodSync(file, 0o600);
+    return db;
+  } catch (error) { if (db.isOpen) db.close(); throw error; }
 }
 export function stateDatabase(): DatabaseSync {
   const directory = dataDirectory();

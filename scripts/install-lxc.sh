@@ -8,7 +8,7 @@ command -v node >/dev/null
 [[ $(node -p 'Number(process.versions.node.split(".")[0])') -ge 22 ]] || { echo 'Node.js 22 or newer is required.' >&2; exit 1; }
 [[ -f "$web_dir/package.json" ]] || { echo 'The sibling homestream-web checkout is required.' >&2; exit 1; }
 apt-get update
-apt-get install -y nginx ffmpeg curl
+apt-get install -y nginx ffmpeg libchromaprint-tools tesseract-ocr tesseract-ocr-eng fontconfig fonts-dejavu-core curl
 id homestream >/dev/null 2>&1 || useradd --system --home /var/lib/homestream --create-home homestream
 install -d -m 750 -o homestream -g homestream /var/lib/homestream
 install -d -m 750 /etc/homestream

@@ -212,6 +212,16 @@ function playbackSession(profile: string, item: MediaItem, at: number, observati
     recommendation_id,row_id,artwork,variant,started_at,last_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
     .run(profile, id, playable, contentKey(item), JSON.stringify(item), origin?.id || '', origin?.rowId || '', origin?.artwork || '', experimentVariant(profile), at, 0);
   const session = db.prepare('SELECT * FROM recommendation_playback_sessions WHERE profile_id=? AND session_id=?').get(profile, id) as unknown as PlaybackSession;
+  // Older TV releases sent compact episode metadata without the series ID.
+  // Repair only that legacy identity, retaining the playable/session guard.
+  if (session.playable_id === playable && playable.startsWith('nat-') && session.content_key !== contentKey(item)) {
+    const episode = db.prepare('SELECT series_id FROM native_media_episodes WHERE id=?').get(playable) as {series_id:string} | undefined;
+    if (episode && [playable, episode.series_id].includes(session.content_key)) {
+      db.prepare('UPDATE recommendation_playback_sessions SET content_key=?,metadata_json=? WHERE profile_id=? AND session_id=?')
+        .run(contentKey(item), JSON.stringify(item), profile, id);
+      session.content_key = contentKey(item);
+    }
+  }
   if (session.playable_id !== playable || session.content_key !== contentKey(item)) throw new Error('Playback session belongs to another title');
   return session;
 }

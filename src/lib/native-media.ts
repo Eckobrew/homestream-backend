@@ -150,6 +150,12 @@ export function ensureNativeMediaTables() {
     CREATE INDEX IF NOT EXISTS idx_native_files_item ON native_media_files(item_id);
     CREATE INDEX IF NOT EXISTS idx_native_files_ep ON native_media_files(episode_id);
 
+    CREATE TABLE IF NOT EXISTS native_auto_skip_segments (
+      file_id TEXT PRIMARY KEY, source_revision INTEGER NOT NULL,
+      file_size INTEGER NOT NULL, file_mtime_ms REAL NOT NULL,
+      segments_json TEXT NOT NULL, detector_version TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS native_watch_history (
       profile_id TEXT NOT NULL,
       item_id TEXT NOT NULL,
@@ -245,6 +251,27 @@ export function parseSkipPreviewItems(raw: string | null | undefined): SkipPrevi
 export function serializeSkipPreviewItems(items: SkipPreviewItem[]): string | null {
   if (items.length === 0) return null;
   return JSON.stringify(items.length === 1 ? items[0] : items);
+}
+
+/** Manual edits (including an explicit empty list) take priority over detection. */
+export function getNativeSkipSegments(fileId: string): SkipSegment[] {
+  const db = stateDatabase();
+  const file = db.prepare('SELECT * FROM native_media_files WHERE id=?').get(fileId);
+  if (!file) return [];
+  try {
+    if (file.manual_skip_json !== null && file.manual_skip_json !== undefined) {
+      return sanitizeSkipSegments(JSON.parse(String(file.manual_skip_json)), Number(file.duration_ticks));
+    }
+    const chapters = sanitizeSkipSegments(JSON.parse(String(file.chapters_json || '[]')), Number(file.duration_ticks));
+    const automatic = db.prepare('SELECT * FROM native_auto_skip_segments WHERE file_id=? AND source_revision=? AND file_size=? AND file_mtime_ms=?')
+      .get(fileId, Number(file.source_revision), Number(file.file_size), Number(file.file_mtime_ms));
+    let mediaUnchanged = false;
+    if (automatic) {
+      try { const stat = fs.statSync(String(file.file_path)); mediaUnchanged = stat.size === Number(file.file_size) && Math.floor(stat.mtimeMs) === Number(file.file_mtime_ms); } catch {}
+    }
+    const detected = automatic && mediaUnchanged ? sanitizeSkipSegments(JSON.parse(String(automatic.segments_json)), Number(file.duration_ticks)) : [];
+    return [...chapters, ...detected.filter(segment => !chapters.some(chapter => chapter.type === segment.type))].sort((a, b) => a.startSeconds - b.startSeconds);
+  } catch { return []; }
 }
 
 function sanitizeSkipSegments(segments: SkipSegment[], durationTicks: number): SkipSegment[] {
@@ -1258,7 +1285,7 @@ export function listNativeLibraryItems(options?: {
     const firstFile = files[0];
     let skipSegments: SkipSegment[] = [];
     try {
-      skipSegments = JSON.parse(String(firstFile?.chapters_json || '[]'));
+      skipSegments = firstFile ? getNativeSkipSegments(String(firstFile.id)) : [];
     } catch {
       skipSegments = [];
     }
@@ -1464,6 +1491,33 @@ export function setManualSkipSegments(fileId: string, segments: SkipSegment[], r
   return true;
 }
 
+/** Validate the complete manifest before changing any manual timestamp. */
+export function importNativeSkipSegments(items: unknown): number {
+  ensureNativeMediaTables();
+  if (!Array.isArray(items) || items.length < 1 || items.length > 200) throw new Error('Import needs 1–200 files');
+  const db = stateDatabase(), seen = new Set<string>();
+  const rows = items.map(item => {
+    if (!item || typeof item !== 'object' || typeof item.fileId !== 'string' || seen.has(item.fileId) || !Array.isArray(item.segments) || item.segments.length > 20) throw new Error('Each file needs a unique fileId and a segments list');
+    seen.add(item.fileId);
+    const file = db.prepare('SELECT duration_ticks FROM native_media_files WHERE id=?').get(item.fileId);
+    if (!file) throw new Error(`File not found: ${item.fileId}`);
+    const duration = Number(file.duration_ticks) / 10_000_000;
+    const segments = item.segments.map((segment: SkipSegment) => {
+      if (!segment || !['intro','recap','credits'].includes(segment.type) || !Number.isFinite(segment.startSeconds) || !Number.isFinite(segment.endSeconds) || segment.startSeconds < 0 || segment.endSeconds <= segment.startSeconds || (duration > 0 && segment.endSeconds > duration)) throw new Error(`Invalid timestamps for ${item.fileId}`);
+      return {type:segment.type,startSeconds:segment.startSeconds,endSeconds:segment.endSeconds};
+    });
+    return {fileId:item.fileId,segments};
+  });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const update = db.prepare('UPDATE native_media_files SET manual_skip_json=? WHERE id=?');
+    for (const row of rows) update.run(JSON.stringify(row.segments),row.fileId);
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
+  bumpNativeLibraryRevision();
+  return rows.length;
+}
+
 export function listNativeFilesForAdmin(limit = 300): Array<{
   fileId: string;
   itemId: string;
@@ -1505,7 +1559,7 @@ export function listNativeFilesForAdmin(limit = 300): Array<{
   return rows.map((r) => {
     let skipSegments: SkipSegment[] = [];
     try {
-      skipSegments = JSON.parse(r.manual_skip_json || r.chapters_json || '[]') as SkipSegment[];
+      skipSegments = getNativeSkipSegments(r.file_id);
     } catch {}
     return {
       fileId: r.file_id,
@@ -1697,12 +1751,13 @@ export function getNativeItemById(id: string, profileId = 'default'): MediaItem 
     const watch = db.prepare('SELECT * FROM native_watch_history WHERE profile_id = ? AND item_id = ?').get(profileId, id) as Record<string, unknown> | undefined;
     const firstFile = files[0] as (NativeMediaFileRow & { source_revision?: number; manual_skip_json?: string | null }) | undefined;
     let skipSegments: SkipSegment[] = [];
-    try { skipSegments = JSON.parse(String(firstFile?.manual_skip_json || firstFile?.chapters_json || '[]')); } catch { skipSegments = []; }
+    try { skipSegments = firstFile ? getNativeSkipSegments(firstFile.id) : []; } catch { skipSegments = []; }
     return {
       id,
       title: String(epRow.name),
       overview: String(epRow.overview || seriesRow?.overview || ''),
       type: 'Episode',
+      tmdbId: Number(seriesRow?.tmdb_id) || undefined,
       posterUrl: String(epRow.still_path || seriesRow?.poster_path || ''),
       backdropUrl: String(seriesRow?.backdrop_path || ''),
       durationMinutes: Math.round(Number(epRow.runtime_seconds || 0) / 60),
@@ -1753,7 +1808,7 @@ export function getNativeItemById(id: string, profileId = 'default'): MediaItem 
   const files = db.prepare('SELECT * FROM native_media_files WHERE item_id = ?').all(id) as unknown as NativeMediaFileRow[];
   const firstFile = files[0] as (NativeMediaFileRow & { source_revision?: number; manual_skip_json?: string | null }) | undefined;
   let skipSegments: SkipSegment[] = [];
-  try { skipSegments = JSON.parse(String(firstFile?.manual_skip_json || firstFile?.chapters_json || '[]')); } catch { skipSegments = []; }
+  try { skipSegments = firstFile ? getNativeSkipSegments(firstFile.id) : []; } catch { skipSegments = []; }
   const watch = db.prepare('SELECT * FROM native_watch_history WHERE profile_id = ? AND item_id = ?').get(profileId, id) as Record<string, unknown> | undefined;
   const playableEpisodeId = isSeries ? getNativeSeriesFirstPlayableEpisodeId(id, profileId) : undefined;
 
@@ -1816,7 +1871,7 @@ function hydrateNativeMediaItems(db: ReturnType<typeof stateDatabase>, rows: Arr
     }));
     const firstFile = files[0];
     let skipSegments: SkipSegment[] = [];
-    try { skipSegments = JSON.parse(String(firstFile?.chapters_json || '[]')); } catch { skipSegments = []; }
+    try { skipSegments = firstFile ? getNativeSkipSegments(String(firstFile.id)) : []; } catch { skipSegments = []; }
     return {
       id,
       title: String(row.title),
@@ -1927,7 +1982,7 @@ export function getNativeResumeItems(profileId = 'default', limit = 15): MediaIt
   ensureNativeMediaTables();
   const db = stateDatabase();
   const rows = db
-    .prepare('SELECT * FROM native_watch_history WHERE profile_id = ? AND played = 0 AND position_ticks > 0 AND COALESCE(hidden_from_continue_watching, 0) = 0 ORDER BY last_played_at DESC LIMIT ?')
+    .prepare('SELECT * FROM native_watch_history WHERE profile_id = ? AND played = 0 AND position_ticks > 0 AND (duration_ticks <= 0 OR position_ticks < duration_ticks * 0.95) AND COALESCE(hidden_from_continue_watching, 0) = 0 ORDER BY last_played_at DESC LIMIT ?')
     .all(profileId, limit) as Array<Record<string, unknown>>;
   const items: MediaItem[] = [];
   for (const r of rows) {
@@ -1935,6 +1990,9 @@ export function getNativeResumeItems(profileId = 'default', limit = 15): MediaIt
     if (!item) continue;
     const dur = Number(r.duration_ticks || item.totalDurationTicks || 0);
     const pos = Number(r.position_ticks || 0);
+    // Resume visibility is independent of the measured-watch completion used by
+    // recommendations. Older clients and skipped credits may not satisfy that.
+    if (dur > 0 && pos >= dur * 0.95) continue;
     item.playbackPositionTicks = pos;
     item.totalDurationTicks = dur;
     item.progressPercent = dur > 0 ? Math.min(99, Math.max(1, Math.round((pos / dur) * 100))) : 5;
@@ -1968,7 +2026,8 @@ export function getNativeEpisodeQueue(itemId: string, profileId = 'default'): Me
     .prepare('SELECT id FROM native_media_episodes WHERE series_id = ? ORDER BY season_number ASC, episode_number ASC')
     .all(seriesId) as Array<{ id: string }>;
   const startIdx = ep ? Math.max(0, eps.findIndex((e) => e.id === itemId)) : 0;
-  return eps.slice(startIdx).map((e) => getNativeItemById(e.id, profileId)).filter((x): x is MediaItem => Boolean(x));
+  return eps.slice(startIdx).map((e) => getNativeItemById(e.id, profileId))
+    .filter((item): item is MediaItem => Boolean(item?.videoStreamUrl));
 }
 
 export function getNativeSimilarItems(itemId: string, limit = 12): MediaItem[] {

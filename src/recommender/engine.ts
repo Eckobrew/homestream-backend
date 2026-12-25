@@ -10,7 +10,7 @@ import { recordOnlineOutcome } from '@/lib/recommendation-online-ranker';
 import { randomUUID } from 'node:crypto';
 import { claimTrainingLock, releaseTrainingLock, ownsTrainingLock, enqueueObservation, exposure, observationDatabase, queueWarmStart } from './observations';
 import type { MediaItem, MediaRowSection } from '@/types';
-import { readState } from '@/state/database';
+import { readState, stateTransaction } from '@/state/database';
 import { contentKey, historyProfileId, learningRevision, recommendationSignals, type RecommendationOrigin, type RecommendationSignals } from '@/lib/recommendation-signals';
 import { evidenceBoost, evidenceFor } from '@/lib/recommendation-enrichment';
 import { candidateKey } from '@/lib/recommendation-fusion';
@@ -148,8 +148,7 @@ export function indexAndScoreFeedV2(
     const scoringStarted = performance.now();
     const externalKeys = new Set<string>();
 
-    db.exec('SAVEPOINT rec_v2_candidates');
-    try {
+    stateTransaction(db, () => {
       for (const row of rows) {
         if (!row.items.length) {
           outputRows.push(row);
@@ -229,11 +228,7 @@ export function indexAndScoreFeedV2(
         const attributedRow = { ...row, items: scored.map(entry => entry.item) };
         outputRows.push(applyLiveOrder ? rerankLearnedRow(attributedRow, frozenLearnedScores.get(row.id)!, candidateKey, blendW) : attributedRow);
       }
-      db.exec('RELEASE rec_v2_candidates');
-    } catch (err) {
-      db.exec('ROLLBACK TO rec_v2_candidates; RELEASE rec_v2_candidates');
-      throw err;
-    }
+    });
 
     // Evaluation records are independent of training and never replace a prepared feed.
     try {
@@ -396,15 +391,14 @@ function processObservationsUnlocked(limit = 25): number {
   observationDatabase();
   let processed = 0;
   for (let i = 0; i < limit; i++) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const found = stateTransaction(db, () => {
       const row = db.prepare(`SELECT o.* FROM recommender_observations o
         LEFT JOIN recommender_observation_state s ON s.observation_id=o.id
         WHERE s.observation_id IS NULL ORDER BY o.id LIMIT 1`).get() as {
           id: number; profile_id: string; recommendation_id: string; row_id: string; content_key: string;
           event_type: string; watch_seconds: number; created_at: number;
         } | undefined;
-      if (!row) { db.exec('COMMIT'); break; }
+      if (!row) return false;
       const snap = exposure(row.profile_id, row.content_key, { id: row.recommendation_id, rowId: row.row_id });
       if (snap) {
         const old = db.prepare(`SELECT * FROM recommender_events WHERE profile_id=? AND recommendation_id=? AND content_key=? AND schema_version=? ORDER BY id DESC LIMIT 1`)
@@ -447,9 +441,10 @@ function processObservationsUnlocked(limit = 25): number {
         }
       }
       db.prepare('INSERT INTO recommender_observation_state VALUES(?,?)').run(row.id,Date.now());
-      db.exec('COMMIT');
-      processed++;
-    } catch (error) { db.exec('ROLLBACK'); throw error; }
+      return true;
+    });
+    if (!found) break;
+    processed++;
   }
   return processed;
 }
@@ -466,8 +461,7 @@ function processNegativesUnlocked(nowMs = Date.now(), limit = 25): number {
   const ids = db.prepare(`SELECT id FROM recommender_events WHERE schema_version=? AND settled=0 AND created_at<=? ORDER BY id LIMIT ?`)
     .all(MODEL_SCHEMA_VERSION,nowMs-NEGATIVE_SETTLE_MS,limit) as Array<{id:number}>;
   for (const { id } of ids) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    stateTransaction(db, () => {
       const row = db.prepare('SELECT * FROM recommender_events WHERE id=? AND settled=0').get(id) as Record<string,any> | undefined;
       if (row) {
         const { model,priorModel,sharedId } = loadProfileModelWithPrior(row.profile_id);
@@ -487,8 +481,7 @@ function processNegativesUnlocked(nowMs = Date.now(), limit = 25): number {
           applyV2UpdateWithMetrics(sharedId,createInitialWeights(sharedId,isKidsProfile(row.profile_id)),featuresToArray(features),0,0.02,{itemEmb,userCentroid,lr:0.005,nowMs});
         }
       }
-      db.exec('COMMIT');
-    } catch(error) { db.exec('ROLLBACK'); throw error; }
+    });
   }
   pruneEventLog();
   return ids.length;
@@ -718,14 +711,12 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now(), jobId?
   recordRetrievalShadow(pid, new Set<string>(), retrieval, nowMs);
   const textShadow = evaluateTextEncoderShadow(pid, signals, { isKids: kids, miniLmEmbeddings: embeddings, nowMs });
 
-  let ckpt;
-  db.exec('SAVEPOINT publish_training');
-  try {
+  const ckpt = stateTransaction(db, () => {
   if(trainingToken && !ownsTrainingLock(trainingToken))throw new Error('Training lease expired; refusing stale publication');
   if(learningRevision(pid)!==revision)throw new Error('Profile changed during training; retry with current history');
   saveModelV2(priorModel);
   saveModelV2(model);
-  ckpt = createCheckpoint(
+  const ckpt = createCheckpoint(
     pid,
     `Warm-start (${posExamples.length} watched, ${negExamples.length} unlabelled comparisons, ${evidenceEnriched} MDBList/Wikidata, ${embeddingsMatched} MiniLM)`,
   );
@@ -733,8 +724,8 @@ export function warmStartProfileV2(profileId: string, nowMs = Date.now(), jobId?
     DO UPDATE SET schema_version=excluded.schema_version,fingerprint=excluded.fingerprint`).run(pid,MODEL_SCHEMA_VERSION,historyFingerprint(pid));
   if(jobId)db.prepare("UPDATE recommender_training_jobs SET state='done',result=?,error=NULL WHERE id=?")
     .run(JSON.stringify({checkpointId:ckpt.checkpointId,updates:model.updates}),jobId);
-  db.exec('RELEASE publish_training');
-  }catch(error){db.exec('ROLLBACK TO publish_training; RELEASE publish_training');throw error;}
+  return ckpt;
+  });
   return {
     profileId: pid,
     harvestedCatalog,

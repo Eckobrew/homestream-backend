@@ -6,6 +6,13 @@ export interface LibraryResponse { items: MediaItem[]; totalCount?: number; filt
 export interface MediaResponse { item: MediaItem; }
 export interface ProfilesResponse { profiles: UserProfile[]; activeProfileId?: string; canSwitchProfile?: boolean; needsSetup?: boolean; }
 export interface PlaybackResponse {
+  startTimeTicks?: number;
+  resumePositionTicks?: number;
+  selectedVersionId?: string;
+  sourceVideoCodec?: string;
+  sourceAudioCodec?: string;
+  transcodeReasons?: string;
+  resolution?: string;
   streamUrl: string;
   isTranscoding: boolean;
   durationSeconds?: number;

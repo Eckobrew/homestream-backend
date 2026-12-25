@@ -177,6 +177,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         query.`subtitle`?.let { url.addQueryParameter("subtitle", it.toString()) }
         query.`index`?.let { url.addQueryParameter("index", it.toString()) }
         query.`sidecar`?.let { url.addQueryParameter("sidecar", it.toString()) }
+        query.`subtitleStartTicks`?.let { url.addQueryParameter("subtitleStartTicks", it.toString()) }
         query.`download`?.let { url.addQueryParameter("download", it.toString()) }
         query.`prepare`?.let { url.addQueryParameter("prepare", it.toString()) }
         query.`maxHeight`?.let { url.addQueryParameter("maxHeight", it.toString()) }
@@ -226,6 +227,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
     fun `web_get_playback`(query: WebGetPlaybackQuery): ApiResponse<PlaybackResponse> {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("playback")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        query.`playbackSessionId`?.let { url.addQueryParameter("playbackSessionId", it.toString()) }
         query.`itemId`.let { url.addQueryParameter("itemId", it.toString()) }
         query.`startTimeTicks`?.let { url.addQueryParameter("startTimeTicks", it.toString()) }
         query.`forceTranscode`?.let { url.addQueryParameter("forceTranscode", it.toString()) }
@@ -287,6 +289,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         query.`mediaSourceId`?.let { url.addQueryParameter("mediaSourceId", it.toString()) }
         query.`versionId`?.let { url.addQueryParameter("versionId", it.toString()) }
         query.`index`?.let { url.addQueryParameter("index", it.toString()) }
+        query.`startTimeTicks`?.let { url.addQueryParameter("startTimeTicks", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
 
@@ -943,6 +946,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         query.`subtitle`?.let { url.addQueryParameter("subtitle", it.toString()) }
         query.`index`?.let { url.addQueryParameter("index", it.toString()) }
         query.`sidecar`?.let { url.addQueryParameter("sidecar", it.toString()) }
+        query.`subtitleStartTicks`?.let { url.addQueryParameter("subtitleStartTicks", it.toString()) }
         query.`download`?.let { url.addQueryParameter("download", it.toString()) }
         query.`prepare`?.let { url.addQueryParameter("prepare", it.toString()) }
         query.`maxHeight`?.let { url.addQueryParameter("maxHeight", it.toString()) }
@@ -992,6 +996,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
     fun `mobile_get_playback`(query: MobileGetPlaybackQuery): ApiResponse<PlaybackResponse> {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("playback")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        query.`playbackSessionId`?.let { url.addQueryParameter("playbackSessionId", it.toString()) }
         query.`itemId`.let { url.addQueryParameter("itemId", it.toString()) }
         query.`startTimeTicks`?.let { url.addQueryParameter("startTimeTicks", it.toString()) }
         query.`forceTranscode`?.let { url.addQueryParameter("forceTranscode", it.toString()) }
@@ -1033,6 +1038,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         query.`mediaSourceId`?.let { url.addQueryParameter("mediaSourceId", it.toString()) }
         query.`versionId`?.let { url.addQueryParameter("versionId", it.toString()) }
         query.`index`?.let { url.addQueryParameter("index", it.toString()) }
+        query.`startTimeTicks`?.let { url.addQueryParameter("startTimeTicks", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
 

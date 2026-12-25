@@ -50,9 +50,10 @@ data_kb=0
 if [[ -d "$old_data" ]]; then data_kb="$(du -sk "$old_data" | awk '{print $1}')"; fi
 [[ "$available_kb" -ge $((data_kb * 3 + 524288)) ]] || { echo 'At least 512 MiB plus three times the state-directory size must remain free.' >&2; exit 1; }
 "$node" "$release/tools/configure.cjs" "$receipt/plan.json" "$release" "$receipt"
-for command in curl ffmpeg nginx runuser; do
+for command in curl ffmpeg fpcalc tesseract nginx runuser fc-match; do
   if ! command -v "$command" >/dev/null; then needs_packages=1; fi
 done
+if command -v fc-match >/dev/null && [[ ! -s "$(fc-match --format '%{file}' sans-serif)" ]]; then needs_packages=1; fi
 if [[ ${needs_packages:-0} == 1 ]]; then
   echo 'Installing missing runtime packages inside LXC 111; package-manager output is kept in the private receipt.'
   if [[ ! -e /usr/sbin/policy-rc.d ]]; then
@@ -61,7 +62,7 @@ if [[ ${needs_packages:-0} == 1 ]]; then
     policy_created=1
   fi
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update > "$receipt/packages.log" 2>&1
-  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y nginx ffmpeg curl util-linux >> "$receipt/packages.log" 2>&1
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y nginx ffmpeg libchromaprint-tools tesseract-ocr tesseract-ocr-eng fontconfig fonts-dejavu-core curl util-linux >> "$receipt/packages.log" 2>&1
   cleanup_policy
   # A newly installed nginx must not open its default port-80 site.
   if [[ $(field nginxWasInstalled) == false ]]; then

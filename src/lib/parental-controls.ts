@@ -239,7 +239,10 @@ export function withParentalControls<Args extends unknown[]>(handler: (...args: 
 
 export async function parentalResponse(request: HttpRequest, response: Response, active: UserProfile | null): Promise<Response> {
   const name = route(request);
-  const receiverResource = name === 'subtitles' || (name === 'playback' && request.nextUrl.searchParams.get('receiver') === 'cast');
+  // Older senders do not identify the receiver. Every negotiated playback URL
+  // must carry its own validated access ticket because a Cast receiver cannot
+  // inherit the sender's Authorization header.
+  const receiverResource = name === 'subtitles' || name === 'playback';
   const protectedProfile = active && (isKids(active) || (await getHomeflixProfiles()).some(isKids));
   if (!receiverResource && !protectedProfile) return response;
   const profile = active || { id: 'local-cast', name: '', avatarColor: '', avatarBg: '', initials: '' };

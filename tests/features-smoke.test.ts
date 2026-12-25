@@ -85,6 +85,13 @@ test('mobile API dispatches watchlist, profile-prefs, collections, backups, and 
     });
     assert.equal(prefPost.statusCode, 200);
     assert.equal(prefPost.json().effective.audioLang, 'ja');
+    const subtitleOnly = await app.inject({
+      method: 'POST', url: '/api/mobile/v1/profile-prefs', headers,
+      payload: { subtitleLang: 'English', subtitleMode: 'always' },
+    });
+    assert.equal(subtitleOnly.statusCode, 200);
+    assert.equal(subtitleOnly.json().effective.audioLang, 'ja');
+    assert.equal(subtitleOnly.json().effective.subtitleLang, 'en');
 
     // 3. Custom collections
     const colCreate = await app.inject({

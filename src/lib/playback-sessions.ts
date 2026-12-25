@@ -153,6 +153,12 @@ export function getPlaybackSession(deviceId: string): PlaybackSession | undefine
   return sessions.get(deviceId);
 }
 
+/** Includes direct play and receivers that need no running FFmpeg process. */
+export function hasActiveVideoPlayback(): boolean {
+  pruneExpired();
+  return [...sessions.values()].some(session => session.mediaType === 'video');
+}
+
 export function sendRemoteCommand(
   targetDeviceId: string,
   type: RemoteCommandType,

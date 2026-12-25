@@ -77,7 +77,7 @@ async function handlePOST(request: HttpRequest) {
     db.exec('BEGIN');
     try {
       for (const entry of body.events) {
-        const item = validLearningItem(entry.item)!;
+        const item = resolveItem(entry.item)!;
         const origin = validRecommendationOrigin(entry.recommendation);
         if (entry.sessionId && (entry.event === 'play' || entry.event === 'failure')) {
           recordSessionEvent(id, item, entry.event, context, { sessionId: entry.sessionId, playableId: entry.playableId || item.id, recommendation: origin });

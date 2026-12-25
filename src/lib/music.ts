@@ -2405,6 +2405,10 @@ export function processNextPlaylistTrack(): void {
         if (downloadMonitorInterval) processNextPlaylistTrack();
       }, SEARCH_PACING_MS);
       pacing.unref();
+    }).catch(error => {
+      // Scheduling a retry can itself fail (for example while SQLite is busy).
+      // Keep a background music job from taking down every video stream.
+      console.error('[music] Could not schedule search retry:', error instanceof Error ? error.name : 'Error');
     });
   }
 }

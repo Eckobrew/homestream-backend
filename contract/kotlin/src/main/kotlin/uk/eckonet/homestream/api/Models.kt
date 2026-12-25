@@ -242,6 +242,13 @@ data class MediaAudioTrack(
 
 @Serializable
 data class PlaybackResponse(
+    @SerialName("startTimeTicks") val `startTimeTicks`: Double? = null,
+    @SerialName("resumePositionTicks") val `resumePositionTicks`: Double? = null,
+    @SerialName("selectedVersionId") val `selectedVersionId`: String? = null,
+    @SerialName("sourceVideoCodec") val `sourceVideoCodec`: String? = null,
+    @SerialName("sourceAudioCodec") val `sourceAudioCodec`: String? = null,
+    @SerialName("transcodeReasons") val `transcodeReasons`: String? = null,
+    @SerialName("resolution") val `resolution`: String? = null,
     @SerialName("streamUrl") val `streamUrl`: String,
     @SerialName("isTranscoding") val `isTranscoding`: Boolean,
     @SerialName("durationSeconds") val `durationSeconds`: Double? = null,
@@ -882,6 +889,7 @@ data class WebGetNativeStreamQuery(
     @SerialName("subtitle") val `subtitle`: String? = null,
     @SerialName("index") val `index`: String? = null,
     @SerialName("sidecar") val `sidecar`: String? = null,
+    @SerialName("subtitleStartTicks") val `subtitleStartTicks`: String? = null,
     @SerialName("download") val `download`: String? = null,
     @SerialName("prepare") val `prepare`: String? = null,
     @SerialName("maxHeight") val `maxHeight`: String? = null
@@ -986,6 +994,7 @@ data class WebPostDownloadsManagerResponse(
 @Serializable
 data class WebGetPlaybackQuery(
     @SerialName("userId") val `userId`: String? = null,
+    @SerialName("playbackSessionId") val `playbackSessionId`: String? = null,
     @SerialName("itemId") val `itemId`: String,
     @SerialName("startTimeTicks") val `startTimeTicks`: String? = null,
     @SerialName("forceTranscode") val `forceTranscode`: String? = null,
@@ -1022,6 +1031,7 @@ data class WebPostPlaybackProgressBody(
     @SerialName("action") val `action`: String? = null,
     @SerialName("recordedAt") val `recordedAt`: Long? = null,
     @SerialName("sessionId") val `sessionId`: String? = null,
+    @SerialName("playbackSessionId") val `playbackSessionId`: String? = null,
     @SerialName("recommendation") val `recommendation`: WebPostPlaybackProgressBodyRecommendation? = null
 )
 
@@ -1121,7 +1131,8 @@ data class WebGetSubtitlesQuery(
     @SerialName("itemId") val `itemId`: String,
     @SerialName("mediaSourceId") val `mediaSourceId`: String? = null,
     @SerialName("versionId") val `versionId`: String? = null,
-    @SerialName("index") val `index`: String? = null
+    @SerialName("index") val `index`: String? = null,
+    @SerialName("startTimeTicks") val `startTimeTicks`: String? = null
 )
 
 @Serializable
@@ -2353,6 +2364,7 @@ data class MobileGetNativeStreamQuery(
     @SerialName("subtitle") val `subtitle`: String? = null,
     @SerialName("index") val `index`: String? = null,
     @SerialName("sidecar") val `sidecar`: String? = null,
+    @SerialName("subtitleStartTicks") val `subtitleStartTicks`: String? = null,
     @SerialName("download") val `download`: String? = null,
     @SerialName("prepare") val `prepare`: String? = null,
     @SerialName("maxHeight") val `maxHeight`: String? = null
@@ -2457,6 +2469,7 @@ data class MobilePostDownloadsManagerResponse(
 @Serializable
 data class MobileGetPlaybackQuery(
     @SerialName("userId") val `userId`: String? = null,
+    @SerialName("playbackSessionId") val `playbackSessionId`: String? = null,
     @SerialName("itemId") val `itemId`: String,
     @SerialName("startTimeTicks") val `startTimeTicks`: String? = null,
     @SerialName("forceTranscode") val `forceTranscode`: String? = null,
@@ -2516,7 +2529,8 @@ data class MobileGetSubtitlesQuery(
     @SerialName("itemId") val `itemId`: String,
     @SerialName("mediaSourceId") val `mediaSourceId`: String? = null,
     @SerialName("versionId") val `versionId`: String? = null,
-    @SerialName("index") val `index`: String? = null
+    @SerialName("index") val `index`: String? = null,
+    @SerialName("startTimeTicks") val `startTimeTicks`: String? = null
 )
 
 @Serializable
@@ -3777,6 +3791,7 @@ data class MobilePostProgressBody(
     @SerialName("action") val `action`: String? = null,
     @SerialName("recordedAt") val `recordedAt`: Long? = null,
     @SerialName("sessionId") val `sessionId`: String? = null,
+    @SerialName("playbackSessionId") val `playbackSessionId`: String? = null,
     @SerialName("recommendation") val `recommendation`: MobilePostProgressBodyRecommendation? = null
 )
 

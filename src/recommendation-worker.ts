@@ -11,6 +11,8 @@ import { buildHome } from './services/home/handler';
 import { HttpRequest } from './http';
 import { pruneProviderCache } from './lib/provider-cache';
 import { closeStateDatabases } from './state/database';
+import { backgroundDatabaseTask } from './lib/background-database';
+import { log } from './log';
 process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND = '1';
 let lastTrainingSchedule=0;
 let lastRankingEvaluation=0;
@@ -21,23 +23,29 @@ let stopping = false;
 for (const signal of ['SIGTERM','SIGINT']) process.once(signal, () => { stopping = true; void stopArtworkWarmup(); });
 while (!stopping) {
   try {
-    if (Date.now()-lastCleanup > 60000) { pruneProviderCache(); await pruneArtworkCache(); processPendingOnlineNegatives(); standaloneRecommender.processPendingNegatives(); lastCleanup=Date.now(); }
+    if (Date.now()-lastCleanup > 60000) {
+      await backgroundDatabaseTask('provider cleanup', pruneProviderCache);
+      await backgroundDatabaseTask('artwork cleanup', pruneArtworkCache);
+      await backgroundDatabaseTask('online negatives', () => processPendingOnlineNegatives(Date.now(), 1));
+      await backgroundDatabaseTask('recommender negatives', () => standaloneRecommender.processPendingNegatives(Date.now(), 1));
+      lastCleanup=Date.now();
+    }
     if (!stopping && Date.now()-lastAutoRequest > 15 * 60000) {
       lastAutoRequest = Date.now();
-      await runAutoRequestCycle().catch(() => {});
+      await backgroundDatabaseTask('auto requests', () => runAutoRequestCycle().catch(() => {}));
     }
     if(Date.now()-lastHeartbeat>15000){workerHeartbeat();lastHeartbeat=Date.now();}
-    if(Date.now()-lastTrainingSchedule>10*60000){standaloneRecommender.scheduleProfileTraining();lastTrainingSchedule=Date.now();}
-    const job = claimFeedBuild();
+    if(Date.now()-lastTrainingSchedule>10*60000){await backgroundDatabaseTask('training schedule', () => standaloneRecommender.scheduleProfileTraining());lastTrainingSchedule=Date.now();}
+    const job = await backgroundDatabaseTask('feed claim', claimFeedBuild);
     if (!job) {
       if (Date.now() - lastRankingEvaluation > 60000) {
         lastRankingEvaluation = Date.now();
-        try { refreshRankingReport(); } catch { observeRecommendation('ranking-evaluation', 'failed', 0); }
+        await backgroundDatabaseTask('ranking evaluation', () => { try { refreshRankingReport(); } catch { observeRecommendation('ranking-evaluation', 'failed', 0); } });
       }
-      standaloneRecommender.processObservations(25);
-      if (standaloneRecommender.processTrainingJob()) continue;
-      let warmed = !stopping ? await warmSemanticStep(8) : 0;
-      if (!stopping && warmed === 0) warmed = await warmEnrichmentStep(3);
+      await backgroundDatabaseTask('observations', () => standaloneRecommender.processObservations(1));
+      if (await backgroundDatabaseTask('model training', () => standaloneRecommender.processTrainingJob())) continue;
+      let warmed = !stopping ? await backgroundDatabaseTask('semantic warmup', () => warmSemanticStep(8)) : 0;
+      if (!stopping && warmed === 0) warmed = await backgroundDatabaseTask('enrichment', () => warmEnrichmentStep(3));
       await new Promise(resolve => setTimeout(resolve, warmed > 0 ? 1500 : 1000));
       continue;
     }
@@ -46,15 +54,22 @@ while (!stopping) {
     try {
       const url = new URL('http://localhost/api/home');
       url.searchParams.set('userId', job.profile);
-      const response = await buildHome(new HttpRequest(url, {headers:JSON.parse(job.headers)}));
+      const response = await backgroundDatabaseTask('home feed', () => buildHome(new HttpRequest(url, {headers:JSON.parse(job.headers)})));
       if (!response.ok) throw new Error('Feed unavailable');
       const feed=await response.json();
-      finishFeedBuild(job.id, job.lease, feed);
+      await backgroundDatabaseTask('feed publication', () => finishFeedBuild(job.id, job.lease, feed));
       observeRecommendation('feed-build','success',performance.now()-started);
       workerHeartbeat();
       warmFeedArtwork(feed);
     } catch { observeRecommendation('feed-build','failed',performance.now()-started);finishFeedBuild(job.id, job.lease); console.error('Recommendation build will retry'); } finally { clearInterval(heartbeat); }
-  } catch { console.error('Recommendation worker unavailable; retrying'); await new Promise(resolve => setTimeout(resolve, 3000)); }
+  } catch (error) {
+    // Release any transaction left open by failed initialization or publication
+    // before yielding; otherwise the API can be locked out indefinitely.
+    closeStateDatabases();
+    log.error('Recommendation worker unavailable; retrying', error);
+    await new Promise(resolve => setTimeout(resolve, 3000));
+  }
 }
+closeStateDatabases();
 await stopArtworkWarmup();
 closeStateDatabases();

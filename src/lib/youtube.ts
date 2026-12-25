@@ -1,5 +1,5 @@
 import { getServerConfig } from './config';
-import { stateDatabase } from '@/state/database';
+import { stateDatabase, stateTransaction } from '@/state/database';
 import { log } from '@/log';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -93,8 +93,7 @@ export function ensureYouTubeTables(): void {
     // Migrate legacy server-wide youtube_subscriptions / youtube_downloads tables to profile-scoped
     const subCols = db.prepare('PRAGMA table_info(youtube_subscriptions)').all() as Array<{ name: string }>;
     if (!subCols.some((c) => c.name === 'profile_id')) {
-      db.exec(`
-        BEGIN IMMEDIATE;
+      stateTransaction(db, () => db.exec(`
         CREATE TABLE youtube_subscriptions_new (
           profile_id TEXT NOT NULL DEFAULT 'default',
           id TEXT NOT NULL,
@@ -126,14 +125,12 @@ export function ensureYouTubeTables(): void {
         FROM youtube_subscriptions;
         DROP TABLE youtube_subscriptions;
         ALTER TABLE youtube_subscriptions_new RENAME TO youtube_subscriptions;
-        COMMIT;
-      `);
+      `));
     }
 
     const dlCols = db.prepare('PRAGMA table_info(youtube_downloads)').all() as Array<{ name: string }>;
     if (!dlCols.some((c) => c.name === 'profile_id')) {
-      db.exec(`
-        BEGIN IMMEDIATE;
+      stateTransaction(db, () => db.exec(`
         CREATE TABLE youtube_downloads_new (
           profile_id TEXT NOT NULL DEFAULT 'default',
           video_id TEXT NOT NULL,
@@ -165,8 +162,7 @@ export function ensureYouTubeTables(): void {
         FROM youtube_downloads;
         DROP TABLE youtube_downloads;
         ALTER TABLE youtube_downloads_new RENAME TO youtube_downloads;
-        COMMIT;
-      `);
+      `));
     }
 
     db.exec(`

@@ -1,4 +1,5 @@
 import { contextFromHeaders, recordLearningProgress, validRecommendationOrigin, canonicalPlayableId } from '@/lib/recommendation-signals';
+import { requestParentalProfile } from '@/lib/parental-runtime';
 import { stateDatabase } from '@/state/database';
 import type { MediaItem } from '@/types';
 import { log } from '@/log';
@@ -9,7 +10,7 @@ import { readSession } from '@/lib/session';
 import { isRequestLocalOrTailscale } from '@/lib/network';
 import { saveStreamProgress, saveCatalogStreamProgress, isCatalogStreamId, streamResumeAction } from '@/lib/stream-progress';
 import { hideFromContinueWatching, recordNativeWatchProgress, startOverNativeItem } from '@/lib/native-media';
-import { resolveNativeFileByItemOrFileId, touchNativeTranscodeSessionByItem } from '@/lib/native-transcode';
+import { resolveNativeFileByItemOrFileId, updateNativePlaybackSession } from '@/lib/native-transcode';
 
 async function handlePOST(request: HttpRequest) {
   try {
@@ -32,6 +33,19 @@ async function handlePOST(request: HttpRequest) {
       return HttpResponse.json({ error: 'Valid itemId is required' }, { status: 400 });
     }
 
+    if (action !== 'startOver' && action !== 'hideContinueWatching' && (!Number.isSafeInteger(positionTicks) || positionTicks < 0 || [isPaused, isStopped, isStarted].some(flag => flag !== undefined && typeof flag !== 'boolean'))) {
+      return HttpResponse.json({ error: 'Valid itemId, positionTicks and playback flags required' }, { status: 400 });
+    }
+    if (body.sessionId !== undefined && (typeof body.sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.sessionId))) return HttpResponse.json({ error: 'Invalid playback session' }, { status: 400 });
+    if (body.playbackSessionId !== undefined && (typeof body.playbackSessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.playbackSessionId))) return HttpResponse.json({ error: 'Invalid playback session' }, { status: 400 });
+    // Authentication/profile validation already happened in the wrapper. Stop
+    // owned work before any database-backed progress or profile lookup.
+    const authorizedProfile = requestParentalProfile();
+    if (isStopped === true && body.playbackSessionId && authorizedProfile) {
+      updateNativePlaybackSession(body.playbackSessionId, authorizedProfile.historyUserId || authorizedProfile.id, true);
+      if (positionTicks === 0) return HttpResponse.json({ success: true });
+    }
+
     const session = await readSession(request.cookies.get('homeflix_session')?.value, 'web');
     const profileId = session && !(await isRequestLocalOrTailscale(request)).isLocalOrTailscale
       ? session.id
@@ -51,10 +65,9 @@ async function handlePOST(request: HttpRequest) {
       return HttpResponse.json({ success: true, updated });
     }
 
-    if (!Number.isSafeInteger(positionTicks) || positionTicks < 0 || [isPaused, isStopped, isStarted].some(flag => flag !== undefined && typeof flag !== 'boolean')) {
-      return HttpResponse.json({ error: 'Valid itemId, positionTicks and playback flags required' }, { status: 400 });
-    }
-    if (body.sessionId !== undefined && (typeof body.sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.sessionId))) return HttpResponse.json({ error: 'Invalid playback session' }, { status: 400 });
+    if (body.playbackSessionId !== undefined) updateNativePlaybackSession(body.playbackSessionId, nativeProfileId, isStopped === true, isPaused === true);
+    // Closing before playback starts must release its job without erasing a resume bookmark.
+    if (isStopped === true && positionTicks === 0 && body.playbackSessionId) return HttpResponse.json({ success: true });
     const observation = { sessionId: body.sessionId, playableId: itemId, isPaused, isStopped, isStarted, recommendation: validRecommendationOrigin(body.recommendation) };
     const recordedAtMs = typeof recordedAt === 'number' && Number.isSafeInteger(recordedAt) && recordedAt > 0 ? recordedAt : undefined;
 
@@ -87,8 +100,6 @@ async function handlePOST(request: HttpRequest) {
         }
         if (nativeItemId !== itemId) saveStreamProgress(effectiveProfileId, nativeItemId, positionTicks);
         saveStreamProgress(effectiveProfileId, itemId, positionTicks);
-        touchNativeTranscodeSessionByItem(fileRow?.item_id || itemId, effectiveProfileId);
-        touchNativeTranscodeSessionByItem(fileRow?.item_id || itemId, nativeProfileId);
       }
       return HttpResponse.json({ success: true, ...(res.skippedStale ? { skippedStale: true } : {}) });
     }

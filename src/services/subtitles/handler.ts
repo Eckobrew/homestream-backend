@@ -21,6 +21,9 @@ async function handleGET(request: HttpRequest) {
     return HttpResponse.json({ error: 'Valid itemId, mediaSourceId and subtitle index required' }, { status: 400 });
   }
 
+  const subtitleOffset = searchParams.get('startTimeTicks');
+  if (subtitleOffset !== null && (!/^\d+$/.test(subtitleOffset) || !Number.isSafeInteger(Number(subtitleOffset)))) return HttpResponse.json({ error: 'Invalid subtitle offset' }, { status: 400 });
+
   const serverDefaultMode = getMediaEngineSettings().subtitleMode;
   const fileRow = resolveNativeFileByItemOrFileId(itemId, searchParams.get('versionId') || undefined);
   const profileId = searchParams.get('userId') || request.cookies.get('homeflix_profile_id')?.value || 'default';
@@ -57,7 +60,7 @@ async function handleGET(request: HttpRequest) {
     subtitles: listNativeSubtitlesForFile(fileRow, {
       subtitleLang: prefs.effective.subtitleLang,
       subtitleMode: prefs.effective.subtitleMode,
-    }),
+    }).map(track => subtitleOffset && track.src ? { ...track, src: `${track.src}&subtitleStartTicks=${subtitleOffset}` } : track),
     subtitleMode: effectiveMode,
   });
 }
