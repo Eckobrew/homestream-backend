@@ -12,11 +12,14 @@ export function copySeekOrigin(output: string, requestedSeconds: number): number
   } catch { return undefined; }
 }
 
-export async function probeCopySeekOrigin(file: string, requestedSeconds: number, observe?: (child: ChildProcess) => void): Promise<number | undefined> {
+export async function probeCopySeekOrigin(file: string, requestedSeconds: number, observe?: (child: ChildProcess) => void, inputHeaders?: string): Promise<number | undefined> {
   try {
-    const pending = execute('ffprobe', ['-v', 'error', '-read_intervals', `${requestedSeconds}%+#1`,
-      '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,flags', '-of', 'json', file],
-      { timeout: 5000, maxBuffer: 128_000 });
+    const args = ['-v', 'error', '-read_intervals', `${requestedSeconds}%+#1`,
+      '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,flags', '-of', 'json'];
+    if (inputHeaders) args.push('-headers', inputHeaders);
+    args.push(file);
+    const pending = execute('ffprobe', args,
+      { timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 128_000 });
     observe?.(pending.child);
     const { stdout } = await pending;
     return copySeekOrigin(stdout, requestedSeconds);

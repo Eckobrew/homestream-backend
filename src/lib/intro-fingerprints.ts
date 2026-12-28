@@ -27,18 +27,23 @@ let running: Promise<void> | undefined;
 let scheduler: ReturnType<typeof setInterval> | undefined;
 let firstScan: ReturnType<typeof setTimeout> | undefined;
 
+const initializedIntroDbs = new WeakSet<ReturnType<typeof stateDatabase>>();
+
 function tables() {
   ensureNativeMediaTables();
   const db = stateDatabase();
-  db.exec(`CREATE TABLE IF NOT EXISTS native_audio_fingerprints (
-    file_id TEXT NOT NULL, window_start REAL NOT NULL, window_seconds INTEGER NOT NULL,
-    identity TEXT NOT NULL, fingerprint_json TEXT NOT NULL,
-    PRIMARY KEY(file_id,window_start,window_seconds)
-  );
-  CREATE TABLE IF NOT EXISTS native_intro_analysis (
-    series_id TEXT NOT NULL, season_number INTEGER NOT NULL, signature TEXT NOT NULL,
-    completed_at TEXT NOT NULL, PRIMARY KEY(series_id,season_number)
-  );`);
+  if (!initializedIntroDbs.has(db)) {
+    db.exec(`CREATE TABLE IF NOT EXISTS native_audio_fingerprints (
+      file_id TEXT NOT NULL, window_start REAL NOT NULL, window_seconds INTEGER NOT NULL,
+      identity TEXT NOT NULL, fingerprint_json TEXT NOT NULL,
+      PRIMARY KEY(file_id,window_start,window_seconds)
+    );
+    CREATE TABLE IF NOT EXISTS native_intro_analysis (
+      series_id TEXT NOT NULL, season_number INTEGER NOT NULL, signature TEXT NOT NULL,
+      completed_at TEXT NOT NULL, PRIMARY KEY(series_id,season_number)
+    );`);
+    initializedIntroDbs.add(db);
+  }
   return db;
 }
 
@@ -252,7 +257,7 @@ async function analyzeSeason(files: File[], signal: AbortSignal, previewOnly: bo
     if (!current || Number(current.source_revision) !== file.source_revision || Number(current.file_size) !== file.file_size || Number(current.file_mtime_ms) !== file.file_mtime_ms) { complete = false; continue; }
     if (!movie && openings.has(file.id)) {
       const identity = db.prepare('SELECT identity FROM native_audio_fingerprints WHERE file_id=? AND window_start=0').get(file.id);
-      if (!identity || String(identity.identity) !== fingerprintIdentity(file)) continue;
+      if (!identity || String(identity.identity) !== fingerprintIdentity(file)) { complete = false; continue; }
     }
     if (!previewOnly) db.prepare(`INSERT INTO native_auto_skip_segments VALUES(?,?,?,?,?,?)
       ON CONFLICT(file_id) DO UPDATE SET source_revision=excluded.source_revision,file_size=excluded.file_size,file_mtime_ms=excluded.file_mtime_ms,
@@ -268,6 +273,21 @@ async function analyzeSeason(files: File[], signal: AbortSignal, previewOnly: bo
 
 async function analyze(seriesId: string | undefined, options: IntroAnalysisOptions, signal: AbortSignal) {
   const db = tables();
+  if (!seriesId) {
+    try {
+      const existingTables = new Set(
+        (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(r => r.name)
+      );
+      for (const table of ['native_audio_fingerprints', 'native_auto_skip_segments', 'native_visual_evidence', 'native_recap_evidence', 'native_recap_black_frames']) {
+        if (existingTables.has(table)) {
+          db.prepare(`DELETE FROM ${table} WHERE file_id NOT IN (SELECT id FROM native_media_files)`).run();
+        }
+      }
+      if (existingTables.has('native_intro_analysis')) {
+        db.prepare('DELETE FROM native_intro_analysis WHERE series_id NOT IN (SELECT id FROM native_media_items)').run();
+      }
+    } catch {}
+  }
   const series = (seriesId ? db.prepare("SELECT id,title,type FROM native_media_items WHERE type IN ('Series','Movie') AND id=?").all(seriesId)
     : db.prepare("SELECT id,title,type FROM native_media_items WHERE type IN ('Series','Movie')").all()) as Array<{ id: string; title: string; type: string }>;
   status.total = series.length;

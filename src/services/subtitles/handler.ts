@@ -1,4 +1,7 @@
 import { withParentalControls } from '@/lib/parental-controls';
+import { requestParentalProfile } from '@/lib/parental-runtime';
+import { isRequestLocalOrTailscale } from '@/lib/network';
+import { offsetSubtitleVtt } from '@/lib/subtitle-vtt';
 import { HttpRequest, HttpResponse } from '@/http';
 import { readSession } from '@/lib/session';
 import { extractNativeSubtitleVtt, listNativeSubtitlesForFile, resolveNativeFileByItemOrFileId } from '@/lib/native-transcode';
@@ -13,6 +16,8 @@ async function handleGET(request: HttpRequest) {
   const indexStr = searchParams.get('index');
 
   if (indexStr !== null && !request.nextUrl.pathname.startsWith('/api/mobile/') &&
+      !requestParentalProfile() &&
+      !(await isRequestLocalOrTailscale(request)).isLocalOrTailscale &&
       !await readSession(request.cookies.get('homeflix_session')?.value, 'web')) {
     return HttpResponse.json({ error: 'Authentication required' }, { status: 401 });
   }
@@ -38,7 +43,8 @@ async function handleGET(request: HttpRequest) {
   if (indexStr !== null && indexStr !== undefined) {
     const vtt = await extractNativeSubtitleVtt(fileRow, parseInt(indexStr, 10));
     if (!vtt) return HttpResponse.json({ error: 'Subtitle not found' }, { status: 404 });
-    return new HttpResponse(vtt, {
+    const output = subtitleOffset ? offsetSubtitleVtt(vtt, Number(subtitleOffset) / 10_000_000) : vtt;
+    return new HttpResponse(output, {
       status: 200,
       headers: {
         'Content-Type': 'text/vtt; charset=utf-8',

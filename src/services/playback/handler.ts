@@ -56,7 +56,7 @@ async function handleGET(request: HttpRequest) {
         }
       }
     }
-    if (!type) type = season || episode ? 'tv' : 'movie';
+    if (!type || (type !== 'movie' && type !== 'tv')) type = season || episode ? 'tv' : 'movie';
 
     let durationSeconds = type === 'tv' ? 2700 : 7200;
     try {
@@ -67,7 +67,11 @@ async function handleGET(request: HttpRequest) {
       }
     } catch {}
 
-    const streamUrl = `/api/stream/torrent?tmdbId=${tmdbId}&type=${type}${season ? `&season=${season}` : ''}${episode ? `&episode=${episode}` : ''}${title ? `&title=${encodeURIComponent(title)}` : ''}${forwardStreamCapabilities(searchParams)}`;
+    const params = new URLSearchParams({ tmdbId: String(tmdbId), type: type === 'tv' ? 'tv' : 'movie' });
+    if (season) params.set('season', String(season));
+    if (episode) params.set('episode', String(episode));
+    if (title) params.set('title', title);
+    const streamUrl = `/api/stream/torrent?${params.toString()}${forwardStreamCapabilities(searchParams)}`;
 
     return HttpResponse.json({
       streamUrl,

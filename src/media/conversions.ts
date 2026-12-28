@@ -26,7 +26,13 @@ export function startConversion(args: string[], signal: AbortSignal, executable 
       throw error;
     }
   }
-  const child = spawn(executable, args);
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(executable, args);
+  } catch (error) {
+    releaseEncode?.();
+    throw error;
+  }
   let finished = false;
   const stop = () => { if (!finished) child.kill('SIGKILL'); };
   const configuredTimeout = Number(process.env.HOMESTREAM_CONVERSION_TIMEOUT_MS || 21600000);

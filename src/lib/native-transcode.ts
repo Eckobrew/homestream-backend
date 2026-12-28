@@ -12,7 +12,7 @@ import { getMediaEngineSettings } from '@/lib/media-settings';
 import { activeLibraryFileClause, ensureNativeMediaTables, getNativeSkipSegments, NativeMediaFileRow, resolveTrickplayUrlForFile } from '@/lib/native-media';
 import { MediaAudioTrack, MediaVersion, SkipSegment, SubtitleTrack } from '@/types';
 import { log } from '@/log';
-import { prepareHardwareEncoding, getNativeHardwareAcceleration, hardwareDeviceArgs, hardwareEncoders, hardwareVideoFilters, hardwareRateControlArgs } from './native-hardware';
+import { prepareHardwareEncoding, getNativeHardwareAcceleration, hardwareDeviceArgs, hardwareEncoders, hardwareVideoFilters, hardwareRateControlArgs, getNativeHdrToneMapping, SOFTWARE_HDR_TONE_MAPPING } from './native-hardware';
 import { getProfileMediaPrefs } from './profile-features';
 import { normalizeMediaLanguage } from './media-language';
 import type { TvVideoCapability } from './tv-playback-profile';
@@ -33,6 +33,7 @@ export interface ActiveStreamSession {
   videoCodec: string;
   sourceStartSeconds?: number;
   hardwareDecoding?: boolean;
+  toneMapping?: 'gpu' | 'cpu' | 'none';
   audioCodec: string;
   bitrateMbps: number;
   dir: string;
@@ -52,6 +53,19 @@ export interface ActiveStreamSession {
 }
 
 const activeSessions = new Map<string, ActiveStreamSession>();
+
+function reuseNativeSession(requestKey: string): ActiveStreamSession | undefined {
+  const existing = [...activeSessions.values()].find(session => session.requestKey === requestKey);
+  if (!existing) return undefined;
+  if (!existing.process) return undefined;
+  if (!existing.startupFailed && !existing.process.killed && (!fs.existsSync(path.join(existing.dir, 'master.m3u8')) || existing.process.exitCode === null || existing.process.exitCode === 0)) {
+    existing.lastAccessAt = Date.now();
+    return existing;
+  }
+  stopNativeStreamSession(existing.id);
+  return undefined;
+}
+
 let nextSequence = 0;
 let shuttingDown = false;
 const nativeBackgroundProcesses = new Set<ChildProcess>();
@@ -215,6 +229,8 @@ export async function startNativeHlsTranscode(options: {
     const acceleration = settings.hwAccel === 'auto'
       ? (options.copyVideo ? 'none' : (await getNativeHardwareAcceleration(settings.vaapiDevice))[0] || 'none')
       : settings.hwAccel;
+    const toneMapping = settings.hdrToneMapping && options.file.has_hdr
+      ? await getNativeHdrToneMapping(settings.vaapiDevice, acceleration) : undefined;
     assertActive();
     const startSec = options.startSeconds && options.startSeconds > 0 ? Math.floor(options.startSeconds) : 0;
     const sourceRev = (options.file as NativeMediaFileRow & { source_revision?: number }).source_revision || 1;
@@ -222,15 +238,11 @@ export async function startNativeHlsTranscode(options: {
       options.file.id, sourceRev, options.profileId, options.playbackSessionId, options.audioIndex, startSec, Boolean(options.copyVideo),
       options.maxWidth ?? null, options.maxHeight ?? null, options.h264Profile ?? null, options.hlsSegmentType ?? null,
       acceleration, settings.vaapiDevice, settings.hdrToneMapping,
-      settings.maxTranscodeBitrateMbps, settings.hlsSegmentSeconds, settings.transcodePreset, settings.transcodeTempDir,
+      settings.maxTranscodeBitrateMbps, settings.hlsSegmentSeconds, settings.transcodePreset, settings.transcodeTempDir, toneMapping,
     ]);
-    const existing = [...activeSessions.values()].find(session => session.requestKey === sessionKey);
+    const existing = reuseNativeSession(sessionKey);
     const sessionId = crypto.randomBytes(12).toString('hex');
-    if (existing && !existing.startupFailed && !existing.process?.killed && (!fs.existsSync(path.join(existing.dir, 'master.m3u8')) || existing.process?.exitCode === null || existing.process?.exitCode === 0)) {
-      existing.lastAccessAt = Date.now();
-      return existing;
-    }
-    if (existing) stopNativeStreamSession(existing.id);
+    if (existing) return existing;
 
     const dir = path.resolve(settings.transcodeTempDir || '/tmp/homestream-transcode', sessionId);
     preparationDirectory = dir;
@@ -238,9 +250,7 @@ export async function startNativeHlsTranscode(options: {
     const playlistPath = path.join(dir, 'master.m3u8');
 
     const filters: string[] = [];
-    if (settings.hdrToneMapping && options.file.has_hdr) {
-      filters.push('zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p');
-    }
+    if (toneMapping) filters.push(toneMapping);
     if (options.maxWidth || options.maxHeight) {
       const maxW = options.maxWidth || 3840;
       const maxH = options.maxHeight || 2160;
@@ -256,17 +266,21 @@ export async function startNativeHlsTranscode(options: {
         nativeBackgroundProcesses.add(child);
         const remove = () => nativeBackgroundProcesses.delete(child);
         child.once('close', remove); child.once('error', remove);
-        const cancel = () => { if (child.exitCode === null && !child.killed) child.kill('SIGTERM'); };
+        const cancel = () => terminateNativeProcess(child);
         preparation.signal.addEventListener('abort', cancel, { once: true });
         child.once('close', () => preparation.signal.removeEventListener('abort', cancel));
         if (preparation.signal.aborted) cancel();
-        onPlaybackRequestFailure(() => { probeCancelled = true; if (child.exitCode === null && !child.killed) child.kill('SIGTERM'); });
-      });
+        onPlaybackRequestFailure(() => { probeCancelled = true; cancel(); });
+      }, options.inputHeaders);
       if (shuttingDown) throw new Error('Media engine is shutting down');
       assertActive();
       if (probeCancelled) throw new Error('Playback request cancelled');
-      if (origin === undefined) videoCodec = 'libx264';
+      if (origin === undefined) videoCodec = acceleration === 'none' ? 'libx264' : hardwareEncoders[acceleration] || 'libx264';
       else sourceStartSeconds = origin;
+      // Another identical seek can finish probing while this request awaits FFprobe.
+      // Recheck before registration; no await may separate this check from publication.
+      const concurrent = reuseNativeSession(sessionKey);
+      if (concurrent) return concurrent;
     }
     const session: ActiveStreamSession = {
       id: sessionId,
@@ -304,7 +318,12 @@ export async function startNativeHlsTranscode(options: {
       args.push('-c:v', encoder);
       if (encoder === 'copy' && options.file.video_codec.toLowerCase() === 'hevc' && options.hlsSegmentType === 'fmp4') args.push('-tag:v', 'hvc1');
       if (encoder !== 'copy') {
-        if (options.h264Profile) args.push('-profile:v', options.h264Profile);
+        if (options.h264Profile) {
+          const mappedProfile = encoder === 'h264_vaapi' && options.h264Profile === 'baseline'
+            ? 'constrained_baseline'
+            : options.h264Profile;
+          args.push('-profile:v', mappedProfile);
+        }
         args.push('-force_key_frames', `expr:gte(t,n_forced*${settings.hlsSegmentSeconds || 4})`);
         if (encoder === 'libx264') {
           args.push('-preset', settings.transcodePreset || 'veryfast', '-pix_fmt', 'yuv420p', '-crf', '20');
@@ -324,13 +343,20 @@ export async function startNativeHlsTranscode(options: {
       );
 
       const releaseEncode = encoder === 'copy' ? undefined : reserveVideoEncode(videoEncodeSlotsFromStreams(options.file.streams_json));
-      const proc = spawn('ffmpeg', args, { cwd: dir, stdio: ['ignore', 'ignore', 'pipe'] });
+      let proc: ChildProcess;
+      try {
+        proc = spawn('ffmpeg', args, { cwd: dir, stdio: ['ignore', 'ignore', 'pipe'] });
+      } catch (spawnError) {
+        releaseEncode?.();
+        throw spawnError;
+      }
       proc.once('error', () => releaseEncode?.());
       proc.once('close', () => releaseEncode?.());
       session.process = proc; session.pid = proc.pid;
       lifecycle.record({ sessionId, pid: proc.pid, event: 'started' });
       session.videoCodec = encoder;
       session.hardwareDecoding = false;
+      session.toneMapping = !toneMapping ? 'none' : filters[0].startsWith('libplacebo=') ? 'gpu' : 'cpu';
       proc.stderr?.on('data', chunk => {
         const message = chunk.toString().trim();
         if (message) log.warn(`[native-ffmpeg ${sessionId}] ${message}`);
@@ -346,6 +372,12 @@ export async function startNativeHlsTranscode(options: {
         if (activeSessions.get(sessionId) !== session || session.startupFailed) return;
         if (code === 0) { session.state = 'completed'; return; }
         if (fs.existsSync(playlistPath)) { session.state = 'failed'; session.startupFailed = true; return; }
+        if (filters[0]?.startsWith('libplacebo=')) {
+          filters[0] = SOFTWARE_HDR_TONE_MAPPING;
+          log.warn(`[native-ffmpeg ${sessionId}] GPU tone mapping failed before publishing HLS; retrying with CPU tone mapping`);
+          try { launch(encoder); } catch { session.startupFailed = true; session.state = 'failed'; }
+          return;
+        }
         if (code !== 0 && encoder !== 'copy' && encoder !== 'libx264') {
           log.warn(`[native-ffmpeg ${sessionId}] ${encoder} failed before publishing HLS; retrying with libx264`);
           try { launch('libx264'); } catch { session.startupFailed = true; session.state = 'failed'; }
@@ -371,6 +403,10 @@ export async function startNativeHlsTranscode(options: {
         let timeout: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([Promise.all(closed), new Promise<void>(resolve => { timeout = setTimeout(resolve, 4000); })]);
         if (timeout) clearTimeout(timeout);
+        assertActive();
+        if (activeSessions.get(sessionId) !== session || !fs.existsSync(dir)) {
+          throw new Error('Transcode session was superseded during startup');
+        }
         try { launch(videoCodec); return session; }
         catch (retryError) { error = retryError; }
       }
@@ -478,6 +514,24 @@ function nativeAudioTracks(file: NativeMediaFileRow): MediaAudioTrack[] {
 }
 
 const inFlightSubtitles = new Map<string, Promise<string | null>>();
+let activeSubtitleExtractions = 0;
+const MAX_SUBTITLE_EXTRACTIONS = 3;
+const subtitleWaiters: Array<() => void> = [];
+const MAX_SIDECAR_SUBTITLE_BYTES = 20 * 1024 * 1024;
+const TEXT_SUBTITLE_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text']);
+
+async function withSubtitleSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (activeSubtitleExtractions >= MAX_SUBTITLE_EXTRACTIONS) {
+    await new Promise<void>((resolve) => subtitleWaiters.push(resolve));
+  }
+  activeSubtitleExtractions++;
+  try {
+    return await task();
+  } finally {
+    activeSubtitleExtractions--;
+    subtitleWaiters.shift()?.();
+  }
+}
 
 async function cachedSubtitleExtraction(cached: string, inputArgs: string[], timeout: number): Promise<string | null> {
   const pending = inFlightSubtitles.get(cached);
@@ -490,7 +544,7 @@ async function cachedSubtitleExtraction(cached: string, inputArgs: string[], tim
     fs.rmSync(cached, { force: true });
   }
   const temporary = `${cached}.${crypto.randomBytes(8).toString('hex')}.tmp`;
-  const job = (async () => {
+  const job = withSubtitleSlot(async () => {
     try {
       await runNativeFfmpeg(['-y', ...inputArgs, '-f', 'webvtt', temporary], timeout);
       const vtt = fs.readFileSync(temporary, 'utf8');
@@ -501,7 +555,7 @@ async function cachedSubtitleExtraction(cached: string, inputArgs: string[], tim
       inFlightSubtitles.delete(cached);
       fs.rmSync(temporary, { force: true });
     }
-  })();
+  });
   inFlightSubtitles.set(cached, job);
   return job;
 }
@@ -513,16 +567,33 @@ export async function extractNativeSubtitleVtt(file: NativeMediaFileRow, index?:
   const sourceRev = (file as NativeMediaFileRow & { source_revision?: number }).source_revision || 1;
 
   if (sidecar) {
-    const safeName = path.basename(sidecar);
-    const full = path.join(path.dirname(file.file_path), safeName);
-    if (!fs.existsSync(full)) return null;
-    if (full.toLowerCase().endsWith('.vtt')) return fs.readFileSync(full, 'utf8');
-    const sidecarMtime = Math.floor(fs.statSync(full).mtimeMs);
-    const cached = path.join(cacheDir, `${file.id}-r${sourceRev}-${sidecarMtime}-${safeName}.vtt`);
-    return cachedSubtitleExtraction(cached, ['-i', full], 30000);
+    if (path.isAbsolute(sidecar) || sidecar.includes('/') || sidecar.includes('\\') || sidecar.includes('\0') || sidecar === '.' || sidecar === '..' || !/\.(vtt|srt)$/i.test(sidecar)) return null;
+    const rawDir = path.resolve(path.dirname(file.file_path));
+    if (!fs.existsSync(rawDir)) return null;
+    const dir = fs.realpathSync(rawDir);
+    const full = path.resolve(dir, sidecar);
+    if (!full.startsWith(dir + path.sep) || !fs.existsSync(full)) return null;
+    const realFull = fs.realpathSync(full);
+    if (!realFull.startsWith(dir + path.sep)) return null;
+    const stat = fs.statSync(realFull);
+    if (!stat.isFile() || stat.size > MAX_SIDECAR_SUBTITLE_BYTES) return null;
+    if (realFull.toLowerCase().endsWith('.vtt')) return fs.readFileSync(realFull, 'utf8');
+    const sidecarMtime = Math.floor(stat.mtimeMs);
+    const cached = path.join(cacheDir, `${file.id}-r${sourceRev}-${sidecarMtime}-${sidecar}.vtt`);
+    return cachedSubtitleExtraction(cached, ['-i', realFull], 30000);
   }
 
-  if (index === undefined || Number.isNaN(index)) return null;
+  if (index === undefined || !Number.isInteger(index) || index < 0) return null;
+  let validIndex = false;
+  try {
+    const streams = JSON.parse(file.streams_json || '[]') as Array<Record<string, unknown>>;
+    validIndex = streams.some(
+      (s) => s.codec_type === 'subtitle' && Number(s.index) === index && TEXT_SUBTITLE_CODECS.has(String(s.codec_name || '').toLowerCase())
+    );
+  } catch {
+    return null;
+  }
+  if (!validIndex) return null;
   const cached = path.join(cacheDir, `${file.id}-r${sourceRev}-${index}.vtt`);
   return cachedSubtitleExtraction(cached, ['-i', file.file_path, '-vn', '-an', '-dn', '-map', `0:${index}`], 120000);
 }
@@ -788,7 +859,7 @@ export async function negotiateNativePlayback(
   return {
     streamUrl: `/api/native/stream?hls=${encodeURIComponent(session.id)}&segment=master.m3u8`,
     isTranscoding: true,
-    playMethod: fit.canCopyVideo ? 'DirectStream' : 'Transcode',
+    playMethod: session.videoCodec === 'copy' ? 'DirectStream' : 'Transcode',
     resolution: outRes,
     selectedVersionId: file.id,
     sourceVideoCodec: file.video_codec || undefined,

@@ -23,7 +23,12 @@ export function videoEncodeSlots(width = 0, height = 0, frameRate = 30): number 
 export function videoEncodeSlotsFromStreams(raw: string | null): number {
   try {
     const video = JSON.parse(raw || '[]').find((stream: { codec_type?: string }) => stream.codec_type === 'video');
-    const [numerator, denominator = 1] = String(video?.avg_frame_rate || video?.r_frame_rate || '30').split('/').map(Number);
-    return videoEncodeSlots(Number(video?.width) || 0, Number(video?.height) || 0, numerator / denominator || 30);
+    let frameRate = 30;
+    for (const raw of [video?.avg_frame_rate, video?.r_frame_rate]) {
+      const [numerator, denominator = 1] = String(raw ?? '').split('/').map(Number);
+      const rate = numerator / denominator;
+      if (denominator > 0 && Number.isFinite(rate) && rate > 0) { frameRate = rate; break; }
+    }
+    return videoEncodeSlots(Number(video?.width) || 0, Number(video?.height) || 0, frameRate);
   } catch { return 1; }
 }

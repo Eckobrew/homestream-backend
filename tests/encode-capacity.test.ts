@@ -3,9 +3,22 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { videoEncodeSlots, reserveVideoEncode, videoEncodeMetrics, VideoEncodeCapacityError } from '../src/media/encode-capacity';
+import { videoEncodeSlots, videoEncodeSlotsFromStreams, reserveVideoEncode, videoEncodeMetrics, VideoEncodeCapacityError } from '../src/media/encode-capacity';
 import { getMediaEngineSettings, saveMediaEngineSettings } from '../src/lib/media-settings';
 import { closeStateDatabases } from '../src/state/database';
+
+test('unknown average frame rates fall back to valid source rates for capacity accounting', () => {
+  const slots = (average: unknown, real: unknown, width = 1920, height = 1080) => videoEncodeSlotsFromStreams(JSON.stringify([
+    { codec_type: 'video', width, height, avg_frame_rate: average, r_frame_rate: real },
+  ]));
+  for (const rate of ['0/0', '0/1', '60/0', '-60/1', 'NaN', '', null]) {
+    assert.equal(slots(rate, '60000/1001'), 2, String(rate));
+  }
+  assert.equal(slots('0/0', '60/1', 3840, 2160), 4);
+  assert.equal(slots('24/1', '60/1'), 1, 'a valid measured average takes precedence');
+  assert.equal(slots('0/0', '0/0'), 1, 'unknown rates use the conservative existing 30fps default');
+  assert.equal(videoEncodeSlotsFromStreams('not json'), 1);
+});
 
 test('saved encoder limits enforce shared capacity, release once, and allow live changes', () => {
   const directory = mkdtempSync(join(tmpdir(), 'homestream-encoders-'));

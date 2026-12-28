@@ -70,14 +70,21 @@ export function recapCandidateFromAudio(anchor: RecapAnchor, duration: number, e
     confidence: 0.85, method: 'audio-black' } : undefined;
 }
 
+const initializedRecapEvidenceDbs = new WeakSet<ReturnType<typeof stateDatabase>>();
+
 function sources(file: RecapFile): Array<{ sidecar?: string; index?: number; identity: unknown }> {
   const found: Array<{ sidecar?: string; index?: number; identity: unknown }> = [];
   const directory = path.dirname(file.file_path), base = path.basename(file.file_path, path.extname(file.file_path));
-  for (const name of fs.readdirSync(directory)) {
-    if (!(name.startsWith(`${base}.`) && /\.(?:srt|vtt)$/i.test(name))) continue;
-    const sidecar = path.join(directory, name), stat = fs.statSync(sidecar);
-    if (stat.isFile() && stat.size <= 2_000_000) found.push({ sidecar, identity: [name, stat.size, stat.mtimeMs] });
-  }
+  try {
+    for (const name of fs.readdirSync(directory)) {
+      if (!(name.startsWith(`${base}.`) && /\.(?:srt|vtt)$/i.test(name))) continue;
+      const sidecar = path.join(directory, name);
+      try {
+        const stat = fs.statSync(sidecar);
+        if (stat.isFile() && stat.size <= 2_000_000) found.push({ sidecar, identity: [name, stat.size, stat.mtimeMs] });
+      } catch {}
+    }
+  } catch {}
   let streams: Array<{index?: number; codec_type?: string; codec_name?: string; tags?: {language?: string}; disposition?: {forced?: number}}> = [];
   try { const parsed = JSON.parse(file.streams_json || '[]'); if (Array.isArray(parsed)) streams = parsed; } catch {}
   for (const stream of streams) {
@@ -98,8 +105,11 @@ export async function detectRecap(file: RecapFile, fileIdentity: string, run: Id
   if (!inputs.length && !context.audioAnchors?.length) return;
   const duration = file.duration_ticks / 10_000_000;
   const db = stateDatabase();
-  db.exec(`CREATE TABLE IF NOT EXISTS native_recap_evidence (
-    file_id TEXT PRIMARY KEY, identity TEXT NOT NULL, candidate_json TEXT NOT NULL)`);
+  if (!initializedRecapEvidenceDbs.has(db)) {
+    db.exec(`CREATE TABLE IF NOT EXISTS native_recap_evidence (
+      file_id TEXT PRIMARY KEY, identity TEXT NOT NULL, candidate_json TEXT NOT NULL)`);
+    initializedRecapEvidenceDbs.add(db);
+  }
   const identity = JSON.stringify([RECAP_DETECTOR_VERSION, fileIdentity, file.duration_ticks, file.chapters_json, context, inputs.map(source => source.identity)]);
   const cached = db.prepare('SELECT candidate_json FROM native_recap_evidence WHERE file_id=? AND identity=?').get(file.id, identity);
   if (cached) {
@@ -143,8 +153,10 @@ export async function detectRecap(file: RecapFile, fileIdentity: string, run: Id
     if (!boundary) {
       const result = await run(signal => runAnalysisTool('ffprobe', ['-v', 'error', '-show_entries', 'chapter=start_time', '-of', 'json', file.file_path],
         signal, undefined, { timeout: 15000, maxOutput: 1_000_000 }));
-      const probed = JSON.parse(result.stdout.toString()) as { chapters?: Array<{ start_time?: string }> };
-      chapters.push(...(probed.chapters || []).map(chapter => Number(chapter.start_time)).filter(Number.isFinite));
+      try {
+        const probed = JSON.parse(result.stdout.toString()) as { chapters?: Array<{ start_time?: string }> };
+        chapters.push(...(probed.chapters || []).map(chapter => Number(chapter.start_time)).filter(Number.isFinite));
+      } catch {}
       boundary = selectRecapBoundary(marker.start, duration, { chapters, intros });
     }
     if (!boundary) {

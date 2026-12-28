@@ -2,7 +2,9 @@ import { rememberPlaybackAvailability } from '@/lib/playback-availability';
 import { findDownloadedNativeFile } from '@/lib/auto-requests';
 import { streamLocalFile } from '@/media/local-file';
 import fs from 'node:fs';
-import { internalTorrentSourceHeaders } from '@/authenticate';
+import { internalTorrentSourceHeaders, isInternalTorrentSourceRequest } from '@/authenticate';
+import { isRequestLocalOrTailscale } from '@/lib/network';
+import { readSession } from '@/lib/session';
 import { castStreamResponse } from '@/lib/cast-stream';
 import { videoEncodeSlotsFromStreams } from '@/media/encode-capacity';
 import { prepareHardwareEncoding } from '@/lib/native-hardware';
@@ -13,7 +15,7 @@ import { withParentalControls } from '@/lib/parental-controls';
 import { RadarrClient } from '@/lib/radarr';
 import { SonarrClient } from '@/lib/sonarr';
 import { TmdbClient } from '@/lib/tmdb';
-import { getOrCreateTorrentEngine, resolveTorrentSource, TorrentStreamFile } from '@/lib/torrent-stream-engine';
+import { getOrCreateTorrentEngine, resolveTorrentSource, TorrentCapacityError, TorrentStreamFile } from '@/lib/torrent-stream-engine';
 import { torrentStreamFileResponse } from '@/lib/torrent-stream-reader';
 import { isVideoFile } from '@/lib/qbittorrent';
 import { startConversion, ConversionCapacityError } from '@/media/conversions';
@@ -56,6 +58,14 @@ async function handleGET(request: HttpRequest) {
     const startSec = parseFloat(searchParams.get('start') || String(Number(searchParams.get('startTimeTicks') || 0) / 10000000));
 
     const availabilityTarget = tmdbIdParam && /^\d+$/.test(tmdbIdParam) ? typeParam === 'movie' ? `movie:${Number(tmdbIdParam)}` : `tv:${Number(tmdbIdParam)}:${Number(seasonParam) || 1}:${Number(episodeParam) || 1}` : undefined;
+    if (magnetParam && !isInternalTorrentSourceRequest(request)) {
+      const local = (await isRequestLocalOrTailscale(request)).isLocalOrTailscale;
+      const webSession = await readSession(request.cookies.get('homeflix_session')?.value, 'web');
+      const mobileSession = await readSession(request.headers.get('authorization')?.replace(/^Bearer /i, ''), 'mobile');
+      if (!local && !webSession?.admin && !mobileSession?.admin) {
+        return HttpResponse.json({ error: 'Administrator access required for direct magnet streaming' }, { status: 403 });
+      }
+    }
     let torrentSource: string | Buffer | null = magnetParam || null;
 
     // Cleanly swap over to downloaded local content if Radarr/Sonarr finished downloading
@@ -86,17 +96,18 @@ async function handleGET(request: HttpRequest) {
         };
         if (localNativeReq) return serveDirectLocal();
         const localVideo = await probeStreamVideo(localMedia.filePath);
-        if (searchParams.get('receiver') === 'cast') return castStreamResponse(request, localMedia.filePath, localVideo);
-        if (startSec === 0 && canDirectStreamSource(localVideo, searchParams, localExt)) return serveDirectLocal();
+        if (searchParams.get('receiver') !== 'cast' && startSec === 0 && canDirectStreamSource(localVideo, searchParams, localExt)) return serveDirectLocal();
         if (request.method === 'HEAD') {
           return new HttpResponse(null, {
             status: 200,
             headers: {
-              'Content-Type': 'video/mp4', 'Cache-Control': 'no-cache, no-store, must-revalidate',
+              'Content-Type': searchParams.get('receiver') === 'cast' ? 'application/vnd.apple.mpegurl' : 'video/mp4',
+              'Cache-Control': 'no-cache, no-store, must-revalidate',
               Connection: 'keep-alive', 'X-HomeStream-Source': 'native-local',
             },
           });
         }
+        if (searchParams.get('receiver') === 'cast') return castStreamResponse(request, localMedia.filePath, localVideo);
         const localQuery = new URLSearchParams(searchParams);
         if (startSec > 0) localQuery.set('forceTranscode', 'true');
         const localStrategy = streamVideoStrategy(localVideo, localQuery);
@@ -130,6 +141,10 @@ async function handleGET(request: HttpRequest) {
               } catch {}
             });
             localProc.stdout.on('error', err => { try { controller.error(err); } catch {} });
+            localProc.stderr.on('data', (errData) => {
+              const msg = errData.toString();
+              if (!msg.includes('Output file is empty')) log.warn('[FFmpeg Local Swap Warning]', msg);
+            });
             request.signal.addEventListener('abort', () => { try { localProc.kill('SIGKILL'); } catch {} });
           },
           pull() { localProc.stdout.resume(); },
@@ -197,7 +212,15 @@ async function handleGET(request: HttpRequest) {
 
     if (availabilityTarget) rememberPlaybackAvailability(availabilityTarget, 'release_found', 'A suitable release was found');
     // 2. Initialize in-process streaming engine
-    const active = getOrCreateTorrentEngine(torrentSource);
+    let active;
+    try {
+      active = getOrCreateTorrentEngine(torrentSource);
+    } catch (err) {
+      if (err instanceof TorrentCapacityError) {
+        return HttpResponse.json({ error: err.message }, { status: 503, headers: { 'Retry-After': '5' } });
+      }
+      throw err;
+    }
 
     // Allow a cold swarm time to return metadata before failing startup.
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -303,8 +326,7 @@ async function handleGET(request: HttpRequest) {
     }
 
     const sourceVideo = await probeStreamVideo(sourceUrl, sourceHeaders);
-    if (searchParams.get('receiver') === 'cast') return castStreamResponse(request, sourceUrl, sourceVideo, sourceHeaders);
-    if (startSec === 0 && canDirectStreamSource(sourceVideo, searchParams, ext)) {
+    if (searchParams.get('receiver') !== 'cast' && startSec === 0 && canDirectStreamSource(sourceVideo, searchParams, ext)) {
       return torrentStreamFileResponse(request, targetFile, types[ext] || 'video/mp4',
         () => active.acquireReader(), () => active.releaseReader(targetFile));
     }
@@ -312,12 +334,13 @@ async function handleGET(request: HttpRequest) {
       return new HttpResponse(null, {
         status: 200,
         headers: {
-          'Content-Type': 'video/mp4',
+          'Content-Type': searchParams.get('receiver') === 'cast' ? 'application/vnd.apple.mpegurl' : 'video/mp4',
           'Cache-Control': 'no-cache, no-store, must-revalidate',
           Connection: 'keep-alive',
         },
       });
     }
+    if (searchParams.get('receiver') === 'cast') return castStreamResponse(request, sourceUrl, sourceVideo, sourceHeaders);
 
     const videoQuery = new URLSearchParams(searchParams);
     // Copying from a preceding keyframe can replay many seconds before the seek.
@@ -412,7 +435,7 @@ async function handleGET(request: HttpRequest) {
       },
     });
   } catch (err: any) {
-    console.error('[stream/torrent] ERROR:', err);
+    log.error('[stream/torrent] ERROR:', err);
     return HttpResponse.json({ error: err?.message || String(err) }, { status: 500 });
   }
 }

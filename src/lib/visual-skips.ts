@@ -154,10 +154,15 @@ async function ocr(image: Buffer, run: IdleAnalysis): Promise<Word[]> {
   return parseOcrTsv(result.stdout.toString());
 }
 
+const initializedVisualEvidenceDbs = new WeakSet<ReturnType<typeof stateDatabase>>();
+
 export async function visualEvidence(file: VisualFile, identity: string, start: number, seconds: number, mode: 'title' | 'credits' | 'refine' | 'credits-refine', run: IdleAnalysis): Promise<FrameEvidence[]> {
   const db = stateDatabase();
-  db.exec(`CREATE TABLE IF NOT EXISTS native_visual_evidence (file_id TEXT NOT NULL,window_start REAL NOT NULL,seconds REAL NOT NULL,mode TEXT NOT NULL,
-    identity TEXT NOT NULL,evidence_json TEXT NOT NULL,PRIMARY KEY(file_id,window_start,seconds,mode));`);
+  if (!initializedVisualEvidenceDbs.has(db)) {
+    db.exec(`CREATE TABLE IF NOT EXISTS native_visual_evidence (file_id TEXT NOT NULL,window_start REAL NOT NULL,seconds REAL NOT NULL,mode TEXT NOT NULL,
+      identity TEXT NOT NULL,evidence_json TEXT NOT NULL,PRIMARY KEY(file_id,window_start,seconds,mode));`);
+    initializedVisualEvidenceDbs.add(db);
+  }
   const key = JSON.stringify([VISUAL_SKIP_VERSION,identity]);
   const cached = db.prepare('SELECT evidence_json FROM native_visual_evidence WHERE file_id=? AND window_start=? AND seconds=? AND mode=? AND identity=?').get(file.id,start,seconds,mode,key);
   if (cached) { try { const parsed = JSON.parse(String(cached.evidence_json)); if (Array.isArray(parsed) && parsed.every(frame => Number.isFinite(frame.time) && Array.isArray(frame.words))) return parsed; } catch {} }
@@ -245,7 +250,12 @@ export function refineWithSilences(segment: SkipSegment, silences: Array<{start:
 
 export async function refineSkipSilence(file: VisualFile, segment: SkipSegment, run: IdleAnalysis): Promise<SkipSegment> {
   // Files without audio can still use visual detection.
-  if (file.streams_json && !JSON.parse(file.streams_json).some((stream: {codec_type?:string}) => stream.codec_type === 'audio')) return segment;
+  if (file.streams_json) {
+    try {
+      const parsed = JSON.parse(file.streams_json);
+      if (Array.isArray(parsed) && !parsed.some((stream: {codec_type?:string}) => stream.codec_type === 'audio')) return segment;
+    } catch {}
+  }
   const silence: Array<{start:number;end:number}> = [];
   for (const boundary of [segment.startSeconds,segment.endSeconds]) {
     const start = Math.max(0,boundary - 2), seconds = Math.min(4,file.duration_ticks / 10_000_000 - start);

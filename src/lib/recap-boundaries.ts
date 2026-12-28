@@ -81,13 +81,18 @@ export function selectRecapBoundary(start: number, duration: number, evidence: {
   return run ? { end: run.start, method: 'black' } : undefined;
 }
 
+const initializedRecapFramesDbs = new WeakSet<ReturnType<typeof stateDatabase>>();
+
 /** Dense decoded-frame evidence, cached separately so subtitle/audio anchors share scans. */
 export async function scanRecapBlackFrames(file: VisualFile, identity: string, start: number, end: number, run: IdleAnalysis): Promise<BlackFrame[]> {
   if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end - start > 722) throw new Error('Invalid recap scan window');
   const db = stateDatabase();
-  db.exec(`CREATE TABLE IF NOT EXISTS native_recap_black_frames (
-    file_id TEXT NOT NULL,start REAL NOT NULL,end REAL NOT NULL,identity TEXT NOT NULL,frames_json TEXT NOT NULL,
-    PRIMARY KEY(file_id,start,end))`);
+  if (!initializedRecapFramesDbs.has(db)) {
+    db.exec(`CREATE TABLE IF NOT EXISTS native_recap_black_frames (
+      file_id TEXT NOT NULL,start REAL NOT NULL,end REAL NOT NULL,identity TEXT NOT NULL,frames_json TEXT NOT NULL,
+      PRIMARY KEY(file_id,start,end))`);
+    initializedRecapFramesDbs.add(db);
+  }
   const key = JSON.stringify([RECAP_BOUNDARY_VERSION, identity]);
   const cached = db.prepare('SELECT frames_json FROM native_recap_black_frames WHERE file_id=? AND start=? AND end=? AND identity=?').get(file.id, start, end, key);
   if (cached) {

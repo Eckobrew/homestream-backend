@@ -46,6 +46,23 @@ function ensureSweeper() {
   timer.unref();
 }
 
+export class TorrentCapacityError extends Error {
+  constructor(message = 'All torrent streaming slots are currently in use. Try again shortly.') {
+    super(message);
+    this.name = 'TorrentCapacityError';
+  }
+}
+
+const MAX_TORRENT_BYTES = 10 * 1024 * 1024;
+
+function isPrivateOrLinkLocalHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || h === '0.0.0.0' ||
+    /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) ||
+    /^169\.254\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+    /^(fc|fd|fe[89ab])/.test(h);
+}
+
 export async function resolveTorrentSource(release: {
   guid?: string;
   magnetUrl?: string;
@@ -58,6 +75,7 @@ export async function resolveTorrentSource(release: {
   // list are essential for starting without waiting on DHT metadata discovery.
   if (release.downloadUrl && /^https?:\/\//i.test(release.downloadUrl)) {
     try {
+      const initialHost = new URL(release.downloadUrl).hostname.toLowerCase();
       let url = release.downloadUrl;
       const signal = AbortSignal.timeout(15000);
       for (let redirects = 0; redirects <= 5; redirects++) {
@@ -68,11 +86,37 @@ export async function resolveTorrentSource(release: {
           if (location.startsWith('magnet:')) return location;
           const next = new URL(location, url);
           if (!['http:', 'https:'].includes(next.protocol)) break;
+          if (next.hostname.toLowerCase() !== initialHost && isPrivateOrLinkLocalHost(next.hostname)) break;
           url = next.href;
           continue;
         }
         if (res.ok) {
-          const data = Buffer.from(await res.arrayBuffer());
+          const contentLen = Number(res.headers.get('content-length') || 0);
+          if (Number.isFinite(contentLen) && contentLen > MAX_TORRENT_BYTES) {
+            await res.body?.cancel();
+            break;
+          }
+          const reader = res.body?.getReader();
+          if (!reader) break;
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              total += value.byteLength;
+              if (total > MAX_TORRENT_BYTES) {
+                await reader.cancel();
+                total = -1;
+                break;
+              }
+              chunks.push(value);
+            }
+          } finally {
+            reader.releaseLock();
+          }
+          if (total < 0) break;
+          const data = Buffer.concat(chunks);
           if (data[0] === 100) return data; // A bencoded torrent dictionary.
           const magnet = data.toString('utf8').trim();
           if (magnet.startsWith('magnet:')) return magnet;
@@ -112,11 +156,13 @@ export function getOrCreateTorrentEngine(source: string | Buffer): ActiveStreamE
 
   ensureSweeper();
 
-  // Evict least-recently-used idle engines when at capacity
+  // Evict least-recently-used idle engines when at capacity; never evict an active viewer.
   while (engines.size >= MAX_ACTIVE_ENGINES) {
-    const oldest = [...engines.values()].find(e => e.activeReaders === 0) || engines.values().next().value;
-    if (!oldest) break;
-    oldest.destroy();
+    const oldestIdle = [...engines.values()].find(e => e.activeReaders === 0);
+    if (!oldestIdle) {
+      throw new TorrentCapacityError();
+    }
+    oldestIdle.destroy();
   }
 
   const cacheKey = crypto.createHash('sha256').update(normalizedKey).digest('hex');
@@ -139,6 +185,7 @@ export function getOrCreateTorrentEngine(source: string | Buffer): ActiveStreamE
     resolveReady = resolve;
     rejectReady = reject;
   });
+  readyPromise.catch(() => {});
   engine.on('error', (error: Error) => rejectReady(error));
 
   const entry: ActiveStreamEngine = {

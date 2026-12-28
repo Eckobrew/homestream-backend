@@ -37,9 +37,14 @@ async function handleGET(request: HttpRequest) {
   // 1. Cached local artwork
   const artwork = searchParams.get('artwork');
   if (artwork) {
-    const safeName = path.basename(artwork);
-    const full = path.join(settings.artworkCacheDir || '/app/data/artwork', safeName);
-    if (!fs.existsSync(full)) return HttpResponse.json({ error: 'Artwork not found' }, { status: 404 });
+    if (!/^[a-zA-Z0-9._-]+$/.test(artwork) || artwork === '.' || artwork === '..') {
+      return HttpResponse.json({ error: 'Artwork not found' }, { status: 404 });
+    }
+    const artRoot = path.resolve(settings.artworkCacheDir || '/app/data/artwork');
+    const full = path.resolve(artRoot, artwork);
+    if (!full.startsWith(artRoot + path.sep) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      return HttpResponse.json({ error: 'Artwork not found' }, { status: 404 });
+    }
     const buf = fs.readFileSync(full);
     return new HttpResponse(buf, {
       status: 200,
@@ -50,16 +55,25 @@ async function handleGET(request: HttpRequest) {
   // 2. Trickplay VTT / sprite sheet
   const trickplayFileId = searchParams.get('trickplay');
   if (trickplayFileId) {
-    const safeId = path.basename(trickplayFileId);
-    const rev = searchParams.get('rev') ? path.basename(searchParams.get('rev')!) : '';
-    const asset = path.basename(searchParams.get('asset') || 'trickplay.vtt');
-    const root = path.join(settings.artworkCacheDir || '/app/data/artwork', 'trickplay');
-    const full = rev ? path.join(root, `${safeId}-r${rev}`, asset) : path.join(root, safeId, asset);
-    if (!fs.existsSync(full)) return HttpResponse.json({ error: 'Trickplay not found' }, { status: 404 });
+    const revParam = searchParams.get('rev') || '';
+    const assetParam = searchParams.get('asset') || 'trickplay.vtt';
+    if (
+      !/^[a-zA-Z0-9_-]+$/.test(trickplayFileId) ||
+      (revParam && !/^[a-zA-Z0-9_-]+$/.test(revParam)) ||
+      !/^[a-zA-Z0-9._-]+\.(?:vtt|jpe?g|png|webp)$/i.test(assetParam)
+    ) {
+      return HttpResponse.json({ error: 'Trickplay not found' }, { status: 404 });
+    }
+    const root = path.resolve(settings.artworkCacheDir || '/app/data/artwork', 'trickplay');
+    const folder = revParam ? `${trickplayFileId}-r${revParam}` : trickplayFileId;
+    const full = path.resolve(root, folder, assetParam);
+    if (!full.startsWith(root + path.sep) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      return HttpResponse.json({ error: 'Trickplay not found' }, { status: 404 });
+    }
     const buf = fs.readFileSync(full);
     return new HttpResponse(buf, {
       status: 200,
-      headers: { 'Content-Type': mimeForFile(full), 'Cache-Control': rev ? 'public, max-age=86400, immutable' : 'public, max-age=3600' },
+      headers: { 'Content-Type': mimeForFile(full), 'Cache-Control': revParam ? 'public, max-age=86400, immutable' : 'public, max-age=3600' },
     });
   }
 
@@ -99,8 +113,15 @@ async function handleGET(request: HttpRequest) {
     onPlaybackRequestFailure(failure => {
       if (sess.startupFailed || (failure instanceof Error && failure.name !== 'AbortError')) stopNativeStreamSession(sess.id, 'stream-failed');
     });
-    const asset = path.basename(searchParams.get('segment') || 'master.m3u8');
-    const full = path.join(sess.dir, asset);
+    const asset = searchParams.get('segment') || 'master.m3u8';
+    if (!/^(?:master\.m3u8|init\.mp4|seg_\d+\.(?:ts|m4s))$/.test(asset)) {
+      return HttpResponse.json({ error: 'Invalid segment' }, { status: 400 });
+    }
+    const sessRoot = path.resolve(sess.dir);
+    const full = path.resolve(sessRoot, asset);
+    if (!full.startsWith(sessRoot + path.sep)) {
+      return HttpResponse.json({ error: 'Invalid segment' }, { status: 400 });
+    }
     const deadline = Date.now() + 20_000;
     while (!fs.existsSync(full) && Date.now() < deadline) {
       if (request.signal.aborted || sess.startupFailed || sess.process?.killed) break;
