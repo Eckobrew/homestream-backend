@@ -92,6 +92,7 @@ test('recommendations metrics endpoint requires admin access and blocks kids pro
   try {
     const adminWeb = await createSession({ id: 'admin-p', name: 'Admin', admin: true }, 'web');
     const userWeb = await createSession({ id: 'user-p', name: 'Member', admin: false }, 'web');
+    const kidsWeb = await createSession({ id: 'admin-p', name: 'Admin', admin: true, activeProfileId: 'kids-p' }, 'web');
     const adminMobile = await createSession({ id: 'admin-p', name: 'Admin', admin: true }, 'mobile');
     const userMobile = await createSession({ id: 'user-p', name: 'Member', admin: false }, 'mobile');
 
@@ -103,7 +104,12 @@ test('recommendations metrics endpoint requires admin access and blocks kids pro
     const userRes = await app.inject({ method: 'GET', url: '/api/v1/recommendations?metrics=true&userId=user-p', headers: { cookie: `homeflix_session=${userWeb}` } });
     assert.equal(userRes.statusCode, 403);
 
-    const kidsRes = await app.inject({ method: 'GET', url: '/api/v1/recommendations?metrics=true&userId=kids-p', headers: { cookie: `homeflix_session=${adminWeb}` } });
+    // Query parameter spoofing cannot switch an admin session into a kids profile.
+    const spoofedKidsRes = await app.inject({ method: 'GET', url: '/api/v1/recommendations?metrics=true&userId=kids-p', headers: { cookie: `homeflix_session=${adminWeb}` } });
+    assert.equal(spoofedKidsRes.statusCode, 200);
+
+    // A session actively switched to a kids profile must be denied metrics access.
+    const kidsRes = await app.inject({ method: 'GET', url: '/api/v1/recommendations?metrics=true', headers: { cookie: `homeflix_session=${kidsWeb}` } });
     assert.equal(kidsRes.statusCode, 403);
 
     const mobileAdminRes = await app.inject({ method: 'GET', url: '/api/mobile/v1/recommendations?metrics=true&userId=admin-p', headers: { authorization: `Bearer ${adminMobile}` } });
@@ -121,7 +127,7 @@ test('recommendations metrics endpoint requires admin access and blocks kids pro
     assert.match(String(rankingReport.headers['content-disposition']), /ranking-report.json/);
     const mobileRanking = await app.inject({ method: 'GET', url: '/api/mobile/v1/recommender?export=ranking-report&userId=admin-p', headers: { authorization: `Bearer ${adminMobile}` } });
     assert.equal(mobileRanking.statusCode, 200);
-    for (const [userId, session] of [['user-p', userWeb], ['kids-p', adminWeb]]) {
+    for (const [userId, session] of [['user-p', userWeb], ['kids-p', kidsWeb]]) {
       const forbidden = await app.inject({ method: 'GET', url: `/api/v1/recommender?export=ranking-report&userId=${userId}`, headers: { cookie: `homeflix_session=${session}` } });
       assert.equal(forbidden.statusCode, 403);
     }

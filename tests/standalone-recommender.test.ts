@@ -8,7 +8,7 @@ const dir = mkdtempSync(join(tmpdir(), 'homestream-rec-v2-'));
 process.env.DATA_DIR = dir;
 process.env.HOMESTREAM_SESSION_SECRET = 'standalone-recommender-test-secret-0123456789abcdef';
 
-const { closeStateDatabases, stateDatabase, writeState } = await import('@/state/database');
+const { closeStateDatabases, stateDatabase, initializeDatabase, writeState } = await import('@/state/database');
 const { createApp } = await import('@/app');
 const { createSession } = await import('@/lib/session');
 const { recordRecommendationEvent, recommendationSignals, viewingContext } = await import('@/lib/recommendation-signals');
@@ -44,6 +44,48 @@ function unitVec(dim: number, peakIndex: number): number[] {
   v[(peakIndex + 17) % dim] = 0.52678268764;
   return v;
 }
+
+test('scoring leaves the writer available and publishes complete exposure batches before returning a feed', () => {
+  const db = stateDatabase();
+  const api = initializeDatabase(join(dir, 'homestream.sqlite'));
+  api.exec('PRAGMA busy_timeout=20');
+  const items = Array.from({ length: 96 }, (_, i) => ({
+    id: `tmdb-movie-${81000+i}`, tmdbId: 81000+i, type: 'Movie' as const, title: `Lock fixture ${i}`,
+    genres: ['Drama'], source: 'tmdb' as const, status: 'not_requested' as const, overview: '', posterUrl: '', backdropUrl: '',
+  }));
+  let extracted = 0, publications = 0;
+  class ProgressScores extends Map<string, number> {
+    override get(key: string) {
+      assert.equal(db.isTransaction, false, 'feature extraction must not hold the writer');
+      if (++extracted === 1 || extracted === items.length) api.exec("INSERT OR REPLACE INTO metadata VALUES('scoring-progress','saved')");
+      return super.get(key);
+    }
+  }
+  const originalExec = db.exec;
+  db.exec = function(sql: string) {
+    const result = originalExec.call(this, sql);
+    if (sql === 'COMMIT') {
+      publications++;
+      api.exec("INSERT OR REPLACE INTO metadata VALUES('between-scoring-batches','saved')");
+    }
+    return result;
+  };
+  try {
+    writeState('profiles', [{ id: 'writer-test', name: 'Writer fixture' }]);
+    const feed = standaloneRecommender.indexAndScoreFeed('writer-test', [{ id: 'recommended-for-you', title: 'Fixtures', items }], {
+      signals: recommendationSignals('writer-test'),
+      fusionScores: new ProgressScores(items.map((item, i) => [`Movie:${item.tmdbId}`, 1/(i+1)])), metadataSupport: new Map(), evaluateLocal: false,
+    });
+    assert.equal(extracted, items.length, 'inference completed rather than falling back after a lock error');
+    assert.ok(publications > 1, 'publication releases the writer between bounded batches');
+    for (const item of feed[0].items) {
+      assert.ok(item.recommendation);
+      assert.ok(api.prepare('SELECT 1 FROM recommender_exposures WHERE profile_id=? AND recommendation_id=? AND content_key=?')
+        .get('writer-test', item.recommendation.id, `Movie:${item.tmdbId}`));
+    }
+    assert.equal(db.isTransaction, false);
+  } finally { db.exec = originalExec; api.close(); }
+});
 
 test('v2-wide-deep-fm has exact 13,882 parameters, lossless serialization, and exact analytical gradients across Wide/FM/MLP/Two-Tower', () => {
   assert.equal(TOTAL_V2_PARAMS, 13882);
@@ -491,4 +533,347 @@ test('AUC compares within each opportunity instead of unrelated score scales',as
   const item=(feedId:string,label:number,prob:number,rank:number)=>({profile_id:'auc',row_id:'row',context_json:JSON.stringify({feedId}),created_at:Date.now(),label,baseline_prob:prob,v1_prob:0,v2_prob:prob,baseline_rank:rank,v2_rank:rank});
   const metrics=summarizeRankingObservations([item('a',1,0.2,1),item('a',0,0.1,2),item('b',1,0.9,1),item('b',0,0.8,2)]);
   assert.equal(metrics.baselineAuc,1);assert.equal(metrics.v2Auc,1);assert.equal(metrics.v1Auc,null);
+});
+
+test('position-bias debiasing neutralizes rowPosition at inference while preserving observed rank in logs', async () => {
+  const { loadModelV2 } = await import('@/recommender/registry');
+  const db = stateDatabase();
+  const profile = 'pos-bias-test';
+  writeState('profiles', [{ id: profile, name: 'Position Bias' }]);
+  const mk = (tmdbId: number) => ({
+    id: `tmdb-movie-${tmdbId}`,
+    tmdbId,
+    type: 'Movie' as const,
+    title: `Identical Title ${tmdbId}`,
+    year: 2024,
+    genres: ['Drama'],
+    communityRating: 7.8,
+    overview: 'Same overview text for position bias check.',
+    posterUrl: '',
+    backdropUrl: '',
+    source: 'tmdb' as const,
+    status: 'not_requested' as const,
+  });
+  const target = mk(71001);
+  const fillers = Array.from({ length: 14 }, (_, i) => mk(71100 + i));
+  const signals = recommendationSignals(profile);
+  const fusion = new Map<string, number>([[`Movie:${target.tmdbId}`, 0.5], ...fillers.map(f => [`Movie:${f.tmdbId}`, 0.5] as [string, number])]);
+
+  const feed1 = standaloneRecommender.indexAndScoreFeed(profile, [{ id: 'recommended-for-you', title: 'Picks', items: [target, ...fillers] }], {
+    signals, fusionScores: fusion, metadataSupport: new Map(), evaluateLocal: false,
+  });
+  const feed15 = standaloneRecommender.indexAndScoreFeed(profile, [{ id: 'recommended-for-you', title: 'Picks', items: [...fillers, target] }], {
+    signals, fusionScores: fusion, metadataSupport: new Map(), evaluateLocal: false,
+  });
+  const rec1 = feed1[0].items[0].recommendation!;
+  const rec15 = feed15[0].items[14].recommendation!;
+  const exp1 = db.prepare('SELECT features_json, v2_prob FROM recommender_exposures WHERE recommendation_id=?').get(rec1.id) as { features_json: string; v2_prob: number };
+  const exp15 = db.prepare('SELECT features_json, v2_prob FROM recommender_exposures WHERE recommendation_id=?').get(rec15.id) as { features_json: string; v2_prob: number };
+  const f1 = JSON.parse(exp1.features_json) as number[];
+  const f15 = JSON.parse(exp15.features_json) as number[];
+
+  assert.ok(f1[16] > f15[16], 'logged rowPosition feature must retain true slot position');
+  assert.ok(Math.abs(exp1.v2_prob - exp15.v2_prob) < 1e-6, `serve-time prob must not depend on baseline slot (got ${exp1.v2_prob} vs ${exp15.v2_prob})`);
+  assert.ok(loadModelV2(profile).weights.wideW[16] !== 0);
+});
+
+test('multi-interest Two-Tower scoring matches orthogonal taste cluster #2 over unrelated title', () => {
+  const db = stateDatabase();
+  const profile = 'multi-interest-test';
+  writeState('profiles', [{ id: profile, name: 'Multi Interest' }]);
+  db.exec(`CREATE TABLE IF NOT EXISTS recommendation_embeddings (
+    content_key TEXT NOT NULL, model TEXT NOT NULL, text_hash TEXT NOT NULL, vector TEXT NOT NULL, expires INTEGER NOT NULL,
+    PRIMARY KEY(content_key, model))`);
+  const future = Date.now() + 7 * 86_400_000;
+  const mk = (tmdbId: number, title: string, genres: string[]) => ({
+    id: `tmdb-movie-${tmdbId}`,
+    tmdbId,
+    type: 'Movie' as const,
+    title,
+    year: 2024,
+    genres,
+    communityRating: 7.5,
+    overview: 'A rich plot overview with plenty of characters for semantic embedding testing.',
+    posterUrl: '',
+    backdropUrl: '',
+    source: 'tmdb' as const,
+    status: 'not_requested' as const,
+  });
+  const wA1 = mk(72001, 'Space Epic 1', ['Science Fiction']);
+  const wA2 = mk(72002, 'Space Epic 2', ['Science Fiction']);
+  const wB1 = mk(72003, 'Jazz Doc 1', ['Documentary']);
+  const wB2 = mk(72004, 'Jazz Doc 2', ['Documentary']);
+  const candB = mk(72010, 'Blues Documentary', ['Documentary']);
+  const candUnrel = mk(72011, 'Slasher Horror', ['Horror']);
+  indexCatalogItems([wA1, wA2, wB1, wB2, candB, candUnrel]);
+
+  const setEmb = (key: string, peak: number) => {
+    const hash = (db.prepare('SELECT embedding_hash FROM recommender_catalog WHERE content_key=?').get(key) as { embedding_hash: string }).embedding_hash;
+    db.prepare('INSERT OR REPLACE INTO recommendation_embeddings VALUES(?,?,?,?,?)').run(key, SEMANTIC_ENCODER_VERSION, hash, JSON.stringify(unitVec(EMB_IN_DIM, peak)), future);
+  };
+  setEmb('Movie:72001', 10);
+  setEmb('Movie:72002', 10);
+  setEmb('Movie:72003', 150);
+  setEmb('Movie:72004', 150);
+  setEmb('Movie:72010', 150);
+  setEmb('Movie:72011', 280);
+
+  for (const w of [wA1, wA2, wB1, wB2]) {
+    for (let i = 0; i < 3; i++) recordRecommendationEvent(profile, w, 'watch', viewingContext(), '', '', 60);
+  }
+  const scored = standaloneRecommender.indexAndScoreFeed(profile, [{ id: 'recommended-for-you', title: 'Picks', items: [candUnrel, candB] }], {
+    signals: recommendationSignals(profile),
+    fusionScores: new Map([['Movie:72010', 0.5], ['Movie:72011', 0.5]]),
+    metadataSupport: new Map(),
+    watchedItems: [wA1, wA2, wB1, wB2],
+  });
+  const idB = scored[0].items.find(i => i.tmdbId === 72010)!.recommendation!.id;
+  const idU = scored[0].items.find(i => i.tmdbId === 72011)!.recommendation!.id;
+  const pB = (db.prepare('SELECT v2_prob FROM recommender_exposures WHERE recommendation_id=?').get(idB) as { v2_prob: number }).v2_prob;
+  const pU = (db.prepare('SELECT v2_prob FROM recommender_exposures WHERE recommendation_id=?').get(idU) as { v2_prob: number }).v2_prob;
+  assert.ok(pB > pU + 0.05, `cluster #2 match (${pB}) should substantially outscore unrelated item (${pU})`);
+});
+
+test('same-opportunity skipped-above hard-negative BPR raises watched-over-skipped margin and detects quick bounces', async () => {
+  const { loadModelV2 } = await import('@/recommender/registry');
+  const db = stateDatabase();
+  const profile = 'bpr-bounce-test';
+  writeState('profiles', [{ id: profile, name: 'BPR Bounce' }]);
+  const mk = (tmdbId: number, genres: string[], rating: number) => ({
+    id: `tmdb-movie-${tmdbId}`,
+    tmdbId,
+    type: 'Movie' as const,
+    title: `BPR Title ${tmdbId}`,
+    year: 2024,
+    genres,
+    communityRating: rating,
+    overview: 'Plot summary for pairwise BPR ranking and quick bounce testing.',
+    posterUrl: '',
+    backdropUrl: '',
+    source: 'tmdb' as const,
+    status: 'not_requested' as const,
+  });
+  const skippedTop = mk(73001, ['Comedy'], 6.5);
+  const bounceItem = mk(73002, ['Action'], 6.8);
+  const watchedLow = mk(73003, ['Thriller'], 8.6);
+  const passiveMiss = mk(73004, ['Horror'], 6.1);
+
+  const feed = standaloneRecommender.indexAndScoreFeed(profile, [{ id: 'recommended-for-you', title: 'Picks', items: [skippedTop, bounceItem, watchedLow, passiveMiss] }], {
+    signals: recommendationSignals(profile),
+    fusionScores: new Map([['Movie:73001', 0.9], ['Movie:73002', 0.7], ['Movie:73003', 0.4], ['Movie:73004', 0.2]]),
+    metadataSupport: new Map(),
+    evaluateLocal: false,
+  });
+  const origOf = (tmdbId: number) => feed[0].items.find(i => i.tmdbId === tmdbId)!.recommendation!;
+  const beforeModel = loadModelV2(profile);
+  const fSkipped = new Float32Array(JSON.parse((db.prepare('SELECT features_json FROM recommender_exposures WHERE recommendation_id=?').get(origOf(73001).id) as { features_json: string }).features_json));
+  const fWatched = new Float32Array(JSON.parse((db.prepare('SELECT features_json FROM recommender_exposures WHERE recommendation_id=?').get(origOf(73003).id) as { features_json: string }).features_json));
+  const beforeMargin = forwardV2(beforeModel.weights, fWatched).logit - forwardV2(beforeModel.weights, fSkipped).logit;
+
+  const now = Date.now();
+  standaloneRecommender.observeOutcome(profile, 'Movie:73001', origOf(73001), 'impression', 0, now - 20 * 60_000);
+  standaloneRecommender.observeOutcome(profile, 'Movie:73002', origOf(73002), 'play', 0, now - 20 * 60_000);
+  standaloneRecommender.observeOutcome(profile, 'Movie:73002', origOf(73002), 'watch', 30, now - 19 * 60_000); // quick bounce <90s
+  standaloneRecommender.observeOutcome(profile, 'Movie:73003', origOf(73003), 'watch', 60, now - 18 * 60_000);
+  standaloneRecommender.observeOutcome(profile, 'Movie:73003', origOf(73003), 'watch', 60, now - 17 * 60_000);
+  standaloneRecommender.observeOutcome(profile, 'Movie:73004', origOf(73004), 'impression', 0, now - 20 * 60_000);
+
+  standaloneRecommender.processObservations(25);
+  const afterModel = loadModelV2(profile);
+  const afterMargin = forwardV2(afterModel.weights, fWatched).logit - forwardV2(afterModel.weights, fSkipped).logit;
+  assert.ok(afterMargin > beforeMargin, `watched-over-skipped margin should increase (${beforeMargin} -> ${afterMargin})`);
+
+  // Settle unclicked impressions and quick bounce (note: watch 30s has settled=0 because weight < 0.85)
+  standaloneRecommender.processPendingNegatives(now, 10);
+  const bounceRow = db.prepare('SELECT label, sample_weight FROM recommender_events WHERE recommendation_id=?').get(origOf(73002).id) as { label: number; sample_weight: number };
+  const passiveRow = db.prepare('SELECT label, sample_weight FROM recommender_events WHERE recommendation_id=?').get(origOf(73004).id) as { label: number; sample_weight: number };
+  assert.equal(bounceRow.label, 0);
+  assert.equal(bounceRow.sample_weight, 0.25, 'quick bounce (<90s) should settle with 0.25 negative weight');
+  assert.equal(passiveRow.label, 0);
+  assert.equal(passiveRow.sample_weight, 0.06, 'passive unclicked impression should settle with 0.06 negative weight');
+});
+
+test('calibrated warm-start uses explicit likes/dislikes and avoids saturating probabilities near 1.0', async () => {
+  const { setTitleRating } = await import('@/lib/recommendation-signals');
+  const { loadModelV2 } = await import('@/recommender/registry');
+  const { extractFeatures24 } = await import('@/recommender/features');
+  const { featuresToArray } = await import('@/recommender/model-v2');
+  const profile = 'warm-cal-test';
+  writeState('profiles', [{ id: profile, name: 'Warm Cal' }]);
+  const mk = (tmdbId: number, genres: string[], type: 'Movie' | 'Series' = 'Movie') => ({
+    id: `tmdb-${type === 'Series' ? 'tv' : 'movie'}-${tmdbId}`,
+    tmdbId,
+    type,
+    title: `Cal Title ${tmdbId}`,
+    year: 2023,
+    genres,
+    communityRating: 7.5,
+    overview: 'Overview text for calibrated warm-start testing.',
+    posterUrl: '',
+    backdropUrl: '',
+    source: 'tmdb' as const,
+    status: 'not_requested' as const,
+  });
+  const w1 = mk(74001, ['Drama', 'Crime']);
+  const w2 = mk(74002, ['Drama', 'Thriller']);
+  const disliked = mk(74003, ['Horror']);
+  const loved = mk(74004, ['Science Fiction']);
+  const fillerNegs = Array.from({ length: 10 }, (_, i) => mk(74100 + i, ['Comedy'], i % 2 === 0 ? 'Movie' : 'Series'));
+  for (const w of [w1, w2]) {
+    for (let i = 0; i < 3; i++) recordRecommendationEvent(profile, w, 'watch', viewingContext(), '', '', 60);
+  }
+  setTitleRating(profile, disliked, -1);
+  setTitleRating(profile, loved, 2);
+  indexCatalogItems([w1, w2, disliked, loved, ...fillerNegs]);
+
+  const res = standaloneRecommender.warmStartProfile(profile, Date.now());
+  assert.ok(res.positivesUsed >= 3, 'warm-start should include loved explicit rating');
+  const model = loadModelV2(profile);
+  const sig = recommendationSignals(profile);
+  const f = featuresToArray(extractFeatures24(mk(74999, ['Drama']), {
+    signals: sig, fusionScore: 0.5, maxFusionScore: 1, sourceCount: 1, metadataSupport: 0.2, semanticMax: 0.5, semanticMean: 0.3, rowPosition: 0, maxGenreWeight: 5,
+  }));
+  const prob = forwardV2(model.weights, f).prob;
+  assert.ok(prob > 0.05 && prob < 0.95, `warm-started probability should remain calibrated (got ${prob})`);
+});
+
+test('multi-cluster balanced retrieval applies fatigue decay and respects per-cluster caps', async () => {
+  const { retrieveTopKLocal } = await import('@/recommender/retrieval');
+  const db = stateDatabase();
+  const profile = 'balanced-retrieval-test';
+  writeState('profiles', [{ id: profile, name: 'Balanced Retrieval' }]);
+  const future = Date.now() + 7 * 86_400_000;
+  const mk = (tmdbId: number, genres: string[], rating = 7.5) => ({
+    id: `tmdb-movie-${tmdbId}`,
+    tmdbId,
+    type: 'Movie' as const,
+    title: `Ret ${tmdbId}`,
+    year: 2024,
+    genres,
+    communityRating: rating,
+    overview: 'A detailed plot overview for balanced multi-cluster retrieval test.',
+    posterUrl: '',
+    backdropUrl: '',
+    source: 'tmdb' as const,
+    status: 'not_requested' as const,
+  });
+  const seedA = mk(75001, ['Sci-Fi']);
+  const seedB = mk(75002, ['Documentary']);
+  const candsA = Array.from({ length: 6 }, (_, i) => mk(75100 + i, ['Sci-Fi'], 8.2));
+  const candsB = Array.from({ length: 3 }, (_, i) => mk(75200 + i, ['Documentary'], 8.0));
+  indexCatalogItems([seedA, seedB, ...candsA, ...candsB]);
+  const setEmb = (key: string, peak: number) => {
+    const hash = (db.prepare('SELECT embedding_hash FROM recommender_catalog WHERE content_key=?').get(key) as { embedding_hash: string }).embedding_hash;
+    db.prepare('INSERT OR REPLACE INTO recommendation_embeddings VALUES(?,?,?,?,?)').run(key, SEMANTIC_ENCODER_VERSION, hash, JSON.stringify(unitVec(EMB_IN_DIM, peak)), future);
+  };
+  setEmb('Movie:75001', 10);
+  setEmb('Movie:75002', 180);
+  for (const c of candsA) setEmb(`Movie:${c.tmdbId}`, 10);
+  for (const c of candsB) setEmb(`Movie:${c.tmdbId}`, 180);
+
+  const signals = recommendationSignals(profile);
+  signals.recentItems = [seedA, seedB];
+  signals.ignored.set('Movie:75100', 8);
+  const w = createInitialWeights(profile, false);
+  const result = retrieveTopKLocal(signals, w, { limit: 5, profileId: profile });
+  const keys = result.candidates.map(c => c.contentKey);
+  const fromB = keys.filter(k => k.startsWith('Movie:7520')).length;
+  assert.ok(fromB >= 1, 'multi-cluster cap must preserve representation from cluster B');
+  const fatigued = result.candidates.find(c => c.contentKey === 'Movie:75100');
+  const fresh = result.candidates.find(c => c.contentKey === 'Movie:75101');
+  if (fatigued && fresh) {
+    assert.ok(fresh.towerScore > fatigued.towerScore, 'fatigued item must score below identical fresh item');
+  }
+});
+
+test('rerankLearnedRow applies MMR diversity, impression fatigue, and controlled exploration without disturbing slot #1', async () => {
+  const { rerankLearnedRow } = await import('@/recommender/ranking');
+  const mk = (id: number, title: string, genres: string[]) => ({
+    id: `tmdb-movie-${id}`,
+    tmdbId: id,
+    type: 'Movie' as const,
+    title,
+    genres,
+    year: 2024,
+    communityRating: 8.0,
+    overview: '',
+    posterUrl: '',
+    backdropUrl: '',
+    source: 'tmdb' as const,
+    status: 'not_requested' as const,
+  });
+  const items = [
+    mk(1, 'Mission Impossible One', ['Action', 'Thriller']),
+    mk(2, 'Mission Impossible Two', ['Action', 'Thriller']),
+    mk(3, 'Mission Impossible Three', ['Action', 'Thriller']),
+    mk(4, 'Quiet Drama Film', ['Drama']),
+    mk(5, 'Fatigued Action Hit', ['Action', 'Thriller']),
+    mk(6, 'Fresh Mystery Gem', ['Mystery', 'Crime']),
+    mk(7, 'Documentary Study', ['Documentary']),
+  ];
+  const probs = new Map<string, number>([
+    ['tmdb-movie-1', 0.90],
+    ['tmdb-movie-2', 0.89],
+    ['tmdb-movie-3', 0.88],
+    ['tmdb-movie-4', 0.84],
+    ['tmdb-movie-5', 0.87],
+    ['tmdb-movie-6', 0.78],
+    ['tmdb-movie-7', 0.76],
+  ]);
+  const row = { id: 'recommended-for-you', title: 'For You', items };
+  const reranked = rerankLearnedRow(row, probs, i => i.id, 1, {
+    ignored: new Map([['tmdb-movie-5', 10]]),
+    exposureCounts: new Map([
+      ['tmdb-movie-1', 50], ['tmdb-movie-2', 50], ['tmdb-movie-3', 50],
+      ['tmdb-movie-4', 50], ['tmdb-movie-5', 50], ['tmdb-movie-6', 0], ['tmdb-movie-7', 50],
+    ]),
+    variant: 'explore',
+    enableExploration: true,
+  });
+  assert.equal(reranked.items[0].id, 'tmdb-movie-1', 'slot #1 must remain pure exploitation');
+  assert.equal(reranked.items[1].id, 'tmdb-movie-4', 'MMR should diversify slot #2 away from identical franchise/genres');
+  const idxFatigued = reranked.items.findIndex(i => i.id === 'tmdb-movie-5');
+  assert.ok(idxFatigued >= 4, `fatigued item should be demoted (got index ${idxFatigued})`);
+  assert.equal(reranked.items[4].id, 'tmdb-movie-6', 'unexplored high-potential item should win exploration slot #5');
+});
+
+test('extractFeatures24 incorporates peopleWeights, negative genre penalties, and context.language', async () => {
+  const { extractFeatures24 } = await import('@/recommender/features');
+  const sig = recommendationSignals('feat-test', { period: 'evening', device: 'desktop', language: 'ja-JP' });
+  sig.genreWeights.set('drama', 10);
+  sig.genreWeights.set('horror', -8);
+  sig.peopleWeights.set('christopher nolan', 10);
+  const itemA = {
+    id: 'tmdb-movie-76001',
+    tmdbId: 76001,
+    type: 'Movie' as const,
+    title: 'Nolan Drama',
+    year: 2025,
+    genres: ['Drama'],
+    director: 'Christopher Nolan',
+    originalLanguage: 'ja',
+    overview: '',
+    posterUrl: '',
+    backdropUrl: '',
+    source: 'tmdb' as const,
+    status: 'not_requested' as const,
+  };
+  const itemB = {
+    ...itemA,
+    id: 'tmdb-movie-76002',
+    tmdbId: 76002,
+    genres: ['Drama', 'Horror'],
+    director: 'Unknown Person',
+    originalLanguage: 'fr',
+  };
+  const fA = extractFeatures24(itemA, {
+    signals: sig, fusionScore: 0.5, maxFusionScore: 1, sourceCount: 1, metadataSupport: 0, semanticMax: 0, semanticMean: 0, rowPosition: 1, maxGenreWeight: 10,
+  });
+  const fB = extractFeatures24(itemB, {
+    signals: sig, fusionScore: 0.5, maxFusionScore: 1, sourceCount: 1, metadataSupport: 0, semanticMax: 0, semanticMean: 0, rowPosition: 1, maxGenreWeight: 10,
+  });
+  assert.ok(fA.castCreator > 0.5 && fB.castCreator === 0, 'peopleWeights must drive castCreator');
+  assert.ok(fA.genre > fB.genre, 'negative genre weight must penalize horror-tagged item');
+  assert.equal(fA.languageMatch, 1, 'context.language must match originalLanguage');
+  assert.equal(fB.languageMatch, 0);
 });

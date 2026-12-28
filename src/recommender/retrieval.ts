@@ -5,12 +5,14 @@ import { cachedCatalogCertification, ratingAllowed, nativeCertification } from '
 import { isKids } from '@/lib/parental-store';
 import { readState } from '@/state/database';
 import type { UserProfile } from '@/types';
-import { stateDatabase, stateTransaction } from '@/state/database';
+import { stateDatabase, stateWriteBatches } from '@/state/database';
+import type { SQLInputValue } from 'node:sqlite';
 import type { MediaItem } from '@/types';
 import { contentKey, type RecommendationSignals } from '@/lib/recommendation-signals';
 import { cosine, tasteGroups } from '@/lib/recommendation-semantic';
 import { EMB_IN_DIM, type RetrievalSnapshot, type RetrievedCandidate, type WideDeepFMWeights } from './types';
 import { projectEmbedding } from './model-v2';
+import { getKidsWarnedKeys } from './llm-critic';
 
 const ready = new WeakSet<ReturnType<typeof stateDatabase>>();
 
@@ -89,46 +91,46 @@ export function indexCatalogItems(items: MediaItem[], nowMs = Date.now()): numbe
       updated_at=excluded.updated_at
   `);
 
-  let count = 0;
-  stateTransaction(db, () => {
-    for (const item of items) {
-      if (!item.tmdbId || !Number.isSafeInteger(item.tmdbId)) continue;
-      const key = contentKey(item);
-      if (item.source === 'native' || item.id.startsWith('nat-')) {
-        const rating = nativeCertification(item.id);
-        if (rating) {
-          cachedCatalogCertification(item.tmdbId, item.type === 'Series' ? 'tv' : 'movie');
-          db.prepare(`INSERT INTO parental_certifications VALUES(?,?,?) ON CONFLICT(content_key)
-            DO UPDATE SET rating=excluded.rating, expires=excluded.expires`)
-            .run(`${item.type === 'Series' ? 'tv' : 'movie'}:${item.tmdbId}`, rating, nowMs + 86400000);
-        }
-      }
-      upsert.run(
-        key,
-        item.tmdbId,
-        item.type === 'Series' ? 'tv' : 'movie',
-        item.title,
-        item.year ?? null,
-        JSON.stringify(item.genres || []),
-        (item.overview || '').slice(0, 4000),
-        item.communityRating ?? null,
-        item.durationMinutes ?? null,
-        item.originalLanguage ?? null,
-        item.posterUrl || null,
-        item.backdropUrl || null,
-        item.source === 'native' ? 1 : 0,
-        ratingAllowed(cachedCatalogCertification(item.tmdbId, item.type === 'Series' ? 'tv' : 'movie'), 'PG') ? 1 : 0,
-        nowMs,
-      );
-      const stored=db.prepare('SELECT overview,genres_json,keywords_json FROM recommender_catalog WHERE content_key=?').get(key) as {overview:string;genres_json:string;keywords_json:string};
-      const keywords=item.keywords?.length?item.keywords:JSON.parse(stored.keywords_json);
-      const text=semanticText({...item,overview:stored.overview,genres:JSON.parse(stored.genres_json),keywords});
-      db.prepare('UPDATE recommender_catalog SET keywords_json=?,embedding_hash=? WHERE content_key=?')
-        .run(JSON.stringify(keywords),text?createHash('sha256').update(text).digest('hex'):null,key);
-      count++;
-    }
-    });
-  return count;
+  // Native certification performs catalogue/schema lookups. Do it before owning
+  // the writer, rather than repeating those reads inside a feed-wide transaction.
+  const prepared = items.filter(item => item.tmdbId && Number.isSafeInteger(item.tmdbId)).map(item => {
+    const key = contentKey(item);
+    const type = item.type === 'Series' ? 'tv' : 'movie';
+    const rating = item.source === 'native' || item.id.startsWith('nat-') ? nativeCertification(item.id) : null;
+    const classification = cachedCatalogCertification(item.tmdbId!, type);
+    const values: SQLInputValue[] = [
+      key,
+      item.tmdbId!,
+      type,
+      item.title,
+      item.year ?? null,
+      JSON.stringify(item.genres || []),
+      (item.overview || '').slice(0, 4000),
+      item.communityRating ?? null,
+      item.durationMinutes ?? null,
+      item.originalLanguage ?? null,
+      item.posterUrl || null,
+      item.backdropUrl || null,
+      item.source === 'native' ? 1 : 0,
+      ratingAllowed(rating || classification, 'PG') ? 1 : 0,
+      nowMs,
+    ];
+    return { item, key, type, rating, values };
+  });
+  if (!prepared.length) return 0;
+  const readStored = db.prepare('SELECT overview,genres_json,keywords_json FROM recommender_catalog WHERE content_key=?');
+  const updateHash = db.prepare('UPDATE recommender_catalog SET keywords_json=?,embedding_hash=? WHERE content_key=?');
+  const certification = db.prepare(`INSERT INTO parental_certifications VALUES(?,?,?) ON CONFLICT(content_key)
+    DO UPDATE SET rating=excluded.rating, expires=excluded.expires`);
+  stateWriteBatches(db, prepared, ({item, key, type, rating, values}) => {
+    if (rating) certification.run(`${type}:${item.tmdbId}`, rating, nowMs + 86400000);
+    upsert.run(...values);
+    const stored=readStored.get(key) as {overview:string;genres_json:string;keywords_json:string};
+    const keywords=item.keywords?.length?item.keywords:JSON.parse(stored.keywords_json);
+    const text=semanticText({...item,overview:stored.overview,genres:JSON.parse(stored.genres_json),keywords});
+    updateHash.run(JSON.stringify(keywords),text?createHash('sha256').update(text).digest('hex'):null,key);
+  });
+  return prepared.length;
 }
 
 export function loadLatestEmbeddings(keys?: string[]): Map<string, number[]> {
@@ -152,20 +154,62 @@ export function buildUserTasteVectors(
 ): { centroid: number[] | null; clusters: number[][] } {
   const vectors: number[][] = [];
   const weights: number[] = [];
+  const seenKeys = new Set<string>();
+  const recentEmb: Array<{ vec: number[]; w: number }> = [];
 
   for (const [idx, item] of signals.recentItems.slice(0, 80).entries()) {
     const key = contentKey(item);
+    if (seenKeys.has(key) || signals.blocked.has(key)) continue;
     const vec = embeddings.get(key);
     if (!vec) continue;
-    const recencyWeight = Math.exp(-idx / 30);
-    const boost = Math.max(0.4, 1 + (signals.boosts.get(key) || 0) * 0.25);
+    seenKeys.add(key);
+    // Dual-timescale recency: short-term mood (tau=8) + long-term taste (tau=35).
+    const timeW = 0.55 * Math.exp(-idx / 8) + 0.45 * Math.exp(-idx / 35);
+    const boost = signals.boosts.get(key) || 0;
+    const boostMult = boost >= 5 ? Math.min(3.5, 1.4 + boost * 0.2) : Math.max(0.4, 1 + Math.min(4, boost) * 0.25);
+    const w = timeW * boostMult;
     vectors.push(vec);
-    weights.push(recencyWeight * boost);
+    weights.push(w);
+    if (idx < 5) recentEmb.push({ vec, w: Math.exp(-idx / 3) });
+  }
+
+  for (const item of signals.ratedItems) {
+    const key = contentKey(item);
+    if (seenKeys.has(key) || signals.blocked.has(key)) continue;
+    const vec = embeddings.get(key);
+    if (!vec) continue;
+    seenKeys.add(key);
+    const timeW = 0.85;
+    const boost = signals.boosts.get(key) || 0;
+    const boostMult = boost >= 5 ? Math.min(3.5, 1.4 + boost * 0.2) : Math.max(0.4, 1 + Math.min(4, boost) * 0.25);
+    vectors.push(vec);
+    weights.push(timeW * boostMult);
   }
 
   if (!vectors.length) return { centroid: null, clusters: [] };
 
   const clusters = tasteGroups(vectors, weights, 4);
+
+  // Short-term session mood cluster if >=2 of the 5 most recent items have embeddings and diverge from long-term clusters.
+  if (recentEmb.length >= 2) {
+    const sessionVec = new Array<number>(EMB_IN_DIM).fill(0);
+    let sw = 0;
+    for (const r of recentEmb) {
+      sw += r.w;
+      for (let d = 0; d < EMB_IN_DIM; d++) sessionVec[d] += r.vec[d] * r.w;
+    }
+    let sNormSq = 0;
+    for (let d = 0; d < EMB_IN_DIM; d++) {
+      sessionVec[d] /= Math.max(sw, 1e-8);
+      sNormSq += sessionVec[d] * sessionVec[d];
+    }
+    const sInv = 1 / Math.sqrt(sNormSq + 1e-12);
+    for (let d = 0; d < EMB_IN_DIM; d++) sessionVec[d] *= sInv;
+    if (clusters.every(c => cosine(sessionVec, c) < 0.92)) {
+      clusters.push(sessionVec);
+    }
+  }
+
   const centroid = new Array<number>(EMB_IN_DIM).fill(0);
   let totalW = 0;
   for (let i = 0; i < vectors.length; i++) {
@@ -225,11 +269,12 @@ export function retrieveTopKLocal(
   }
 
   const watchedSet = new Set(signals.recentItems.map(contentKey));
+  const kidsWarned = options.isKids ? (() => { try { return getKidsWarnedKeys(); } catch { return new Set<string>(); } })() : new Set<string>();
   const projectedClusters = clusters.map(c => projectEmbedding(weights, c));
-  const scored: RetrievedCandidate[] = [];
+  const scored: Array<{ candidate: RetrievedCandidate; clusterIdx: number }> = [];
 
   for (const row of catalogRows) {
-    if (options.isKids && !catalogAllowedForProfile(row.content_key, options.profileId)) continue;
+    if (options.isKids && (!catalogAllowedForProfile(row.content_key, options.profileId) || kidsWarned.has(row.content_key))) continue;
     const emb = embeddings.get(row.content_key);
     if (!emb) continue;
     embeddedCount++;
@@ -239,39 +284,82 @@ export function retrieveTopKLocal(
     if (!options.isKids && watchedSet.has(row.content_key)) continue;
 
     let maxRawSim = -1;
-    for (const c of clusters) {
-      const s = cosine(emb, c);
-      if (s > maxRawSim) maxRawSim = s;
+    let bestRawIdx = 0;
+    for (let ci = 0; ci < clusters.length; ci++) {
+      const s = cosine(emb, clusters[ci]);
+      if (s > maxRawSim) {
+        maxRawSim = s;
+        bestRawIdx = ci;
+      }
     }
 
     const itemProj = projectEmbedding(weights, emb);
     let maxTowerSim = -1;
-    for (const pc of projectedClusters) {
+    let bestTowerIdx = bestRawIdx;
+    for (let ci = 0; ci < projectedClusters.length; ci++) {
+      const pc = projectedClusters[ci];
       let dot = 0;
       for (let d = 0; d < pc.length; d++) dot += itemProj[d] * pc[d];
-      if (dot > maxTowerSim) maxTowerSim = dot;
+      if (dot > maxTowerSim) {
+        maxTowerSim = dot;
+        bestTowerIdx = ci;
+      }
     }
 
     const combined = (1 - towerBlend) * maxRawSim + towerBlend * maxTowerSim;
+    const ratingBonus = row.community_rating
+      ? Math.max(-0.12, Math.min(0.08, ((row.community_rating - 6.5) / 3.5) * 0.12))
+      : 0;
+    const ignored = signals.ignored.get(row.content_key) || 0;
+    const fatigue = ignored > 0 ? 1 / (1 + 0.12 * ignored) : 1;
+    const finalScore = (combined + ratingBonus) * fatigue;
+
     let genres: string[] = [];
     try { genres = JSON.parse(row.genres_json) as string[]; } catch {}
 
     scored.push({
-      contentKey: row.content_key,
-      tmdbId: row.tmdb_id,
-      mediaType: row.media_type === 'tv' ? 'tv' : 'movie',
-      title: row.title,
-      year: row.year,
-      genres,
-      communityRating: row.community_rating,
-      similarity: Math.max(0, maxRawSim),
-      towerScore: combined,
-      isLocal: Boolean(row.is_local),
+      clusterIdx: bestTowerIdx,
+      candidate: {
+        contentKey: row.content_key,
+        tmdbId: row.tmdb_id,
+        mediaType: row.media_type === 'tv' ? 'tv' : 'movie',
+        title: row.title,
+        year: row.year,
+        genres,
+        communityRating: row.community_rating,
+        similarity: Math.max(0, maxRawSim),
+        towerScore: finalScore,
+        isLocal: Boolean(row.is_local),
+      },
     });
   }
 
-  scored.sort((a, b) => b.towerScore - a.towerScore);
-  return { candidates: scored.slice(0, limit), catalogSize, embeddedCount };
+  scored.sort((a, b) => b.candidate.towerScore - a.candidate.towerScore);
+
+  if (clusters.length > 1 && scored.length > limit) {
+    const cap = Math.max(2, Math.ceil(limit * 0.6));
+    const perCluster = new Map<number, number>();
+    const chosen: RetrievedCandidate[] = [];
+    const deferred: RetrievedCandidate[] = [];
+    for (const entry of scored) {
+      if (chosen.length >= limit) break;
+      const count = perCluster.get(entry.clusterIdx) || 0;
+      if (entry.candidate.similarity >= 0.15 && count < cap) {
+        perCluster.set(entry.clusterIdx, count + 1);
+        chosen.push(entry.candidate);
+      } else {
+        deferred.push(entry.candidate);
+      }
+    }
+    for (const cand of deferred) {
+      if (chosen.length >= limit) break;
+      chosen.push(cand);
+    }
+    chosen.sort((a, b) => b.towerScore - a.towerScore);
+    return { candidates: chosen, catalogSize, embeddedCount };
+  }
+
+  return { candidates: scored.slice(0, limit).map(s => s.candidate), catalogSize, embeddedCount };
 }
 
 export function recordRetrievalShadow(

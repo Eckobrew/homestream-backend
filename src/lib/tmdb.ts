@@ -448,6 +448,9 @@ export class TmdbClient {
     certificationLte?: string;
     voteAverageGte?: number;
     voteCountGte?: number;
+    yearGte?: number;
+    yearLte?: number;
+    runtimeLte?: number;
     sortBy?: string;
     page?: number;
   }): Promise<MediaItem[]> {
@@ -468,6 +471,15 @@ export class TmdbClient {
       params.without_genres = Array.isArray(options.withoutGenres)
         ? options.withoutGenres.join(',')
         : options.withoutGenres;
+    }
+    if (options.yearGte) {
+      params[mediaType === 'tv' ? 'first_air_date.gte' : 'primary_release_date.gte'] = `${Math.floor(options.yearGte)}-01-01`;
+    }
+    if (options.yearLte) {
+      params[mediaType === 'tv' ? 'first_air_date.lte' : 'primary_release_date.lte'] = `${Math.floor(options.yearLte)}-12-31`;
+    }
+    if (options.runtimeLte && options.runtimeLte > 0) {
+      params['with_runtime.lte'] = Math.floor(options.runtimeLte);
     }
     if (mediaType === 'movie' && options.certificationCountry && options.certificationLte) {
       params.certification_country = options.certificationCountry;

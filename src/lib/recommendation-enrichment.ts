@@ -15,6 +15,22 @@ function database(){const db=stateDatabase();if(!ready.has(db)){db.exec(`CREATE 
 const SEVEN_DAYS = 7 * 86400000;
 export function saveEvidence(key:string,source:string,value:TitleEvidence,ttl=86400000){const now=Date.now();ttl=Math.min(ttl,value.retainUntil===undefined?ttl:value.retainUntil-now);if(ttl<=0)return;database().prepare(`INSERT INTO recommendation_evidence VALUES(?,?,?,?,?) ON CONFLICT(content_key,source) DO UPDATE SET observed=excluded.observed,expires=excluded.expires,value=excluded.value`).run(key,source,now,now+Math.min(ttl,SEVEN_DAYS),JSON.stringify(value));}
 export function evidenceFor(key:string):TitleEvidence[]{return (database().prepare('SELECT value FROM recommendation_evidence WHERE content_key=? AND expires>?').all(key,Date.now()) as {value:string}[]).map(row=>JSON.parse(row.value));}
+export function evidenceForKeys(keys:string[]):Map<string,TitleEvidence[]>{
+  const result=new Map<string,TitleEvidence[]>();
+  const unique=[...new Set(keys.filter(Boolean))];
+  if(!unique.length)return result;
+  const db=database(),now=Date.now();
+  for(let offset=0;offset<unique.length;offset+=200){
+    const chunk=unique.slice(offset,offset+200);
+    const rows=db.prepare(`SELECT content_key,value FROM recommendation_evidence WHERE content_key IN (${chunk.map(()=>'?').join(',')}) AND expires>?`).all(...chunk,now) as Array<{content_key:string;value:string}>;
+    for(const row of rows){
+      const list=result.get(row.content_key)||[];
+      list.push(JSON.parse(row.value) as TitleEvidence);
+      result.set(row.content_key,list);
+    }
+  }
+  return result;
+}
 function valid(value:unknown,max:number){return typeof value==='number'&&Number.isFinite(value)&&value>0&&value<=max?value:undefined;}
 /** Critics are deduplicated by underlying source, regardless of aggregator. Missing signals are neutral. */
 export function evidenceBoost(evidence:TitleEvidence[],item:MediaItem,signals?:RecommendationSignals,commercialPeers:TitleEvidence[]=[]):number {

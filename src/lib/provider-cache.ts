@@ -1,6 +1,6 @@
 import { observeRecommendation } from './recommendation-observability';
 import { createHash, randomUUID } from 'node:crypto';
-import { stateDatabase, dataDirectory } from '@/state/database';
+import { stateDatabase, stateTransaction, dataDirectory } from '@/state/database';
 
 export type Provider = 'tmdb' | 'trakt' | 'wikidata' | 'mdblist';
 type Priority = 'background' | 'interactive';
@@ -40,8 +40,7 @@ function database() {
 function claim(key: string, identity: string, rules: Policy, priority: Priority, leaseMs: number) {
   const db = database(), now = Date.now(), day = `day:${new Date(now).toISOString().slice(0,10)}`;
   const window = `window:${Math.floor(now / rules.windowMs)*rules.windowMs}`;
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  return stateTransaction(db, () => {
     db.prepare('DELETE FROM provider_leases WHERE expires<=?').run(now);
     const cooldown = db.prepare('SELECT cooldown FROM provider_control WHERE identity=?').get(identity) as {cooldown:number} | undefined;
     const lease = db.prepare('SELECT 1 FROM provider_leases WHERE key=?').get(key);
@@ -56,8 +55,8 @@ function claim(key: string, identity: string, rules: Policy, priority: Priority,
       db.prepare('INSERT INTO provider_leases VALUES(?,?,?,?)').run(key,identity,token,now+leaseMs);
       for (const bucket of [day,window]) db.prepare('INSERT INTO provider_usage VALUES(?,?,1) ON CONFLICT(identity,bucket) DO UPDATE SET used=used+1').run(identity,bucket);
     }
-    db.exec('COMMIT'); return {state,token};
-  } catch(error) { db.exec('ROLLBACK'); throw error; }
+    return {state,token};
+  });
 }
 function cached<T>(key: string): {value:T|null} | undefined {
   const row = database().prepare('SELECT value,expires FROM provider_responses WHERE key=? AND expires>?').get(key,Date.now()) as {value:string;expires:number} | undefined;

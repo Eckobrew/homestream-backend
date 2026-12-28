@@ -27,6 +27,7 @@ import { withParentalControls } from '@/lib/parental-controls';
 import { HttpRequest, HttpResponse } from '@/http';
 import { TmdbClient } from '@/lib/tmdb';
 import { SmartRecommendationEngine } from '@/lib/recommendations';
+import { selectPersonalizedHero } from '@/recommender/slate';
 import { getNativeUserRequests } from '@/lib/user-requests';
 import { resolveProfileId } from '@/lib/profiles';
 import { getNativeResumeItems, listNativeLibraryItems } from '@/lib/native-media';
@@ -170,7 +171,10 @@ export async function buildHome(request: HttpRequest) {
       const rated = topRated.filter(permitted);
       if (rated.length) sections.push({ id: 'highly-rated-library', title: 'Highly Rated in Your Library', items: rated.slice(0, 10) });
     }
-    const rankedHero = [...new Map(candidates.filter(item => item.backdropUrl && item.overview).map(item => [contentKey(item), item])).values()].slice(0, 5);
+    const rankedHero = selectPersonalizedHero(candidates, {
+      profileId: targetUserId || 'default',
+      signals,
+    });
     featuredHeroItems = rankedHero;
     heroCandidate = rankedHero[0] || null;
     const safeMovies = latestMovies.filter(permitted);
@@ -275,40 +279,64 @@ export async function buildHome(request: HttpRequest) {
   }
 }
 
-async function handleGET(request: HttpRequest) {
-  const sizeRaw = request.nextUrl.searchParams.get('pageSize');
-  if (!sizeRaw) return buildHome(request); // Existing clients keep the complete response during migration.
-  const size = Number(sizeRaw);
-  if (!Number.isInteger(size) || size < 1 || size > 12) return HttpResponse.json({ error: 'pageSize must be between 1 and 12' }, { status: 400 });
-  const profile = await resolveProfileId(request.nextUrl.searchParams.get('userId') || request.cookies.get('homeflix_profile_id')?.value) || 'default';
-  const context = contextFromHeaders(request.headers);
-  const signals = recommendationSignals(profile, context);
+async function preparedHome(request: HttpRequest, profile: string, coldFallback?: () => Promise<HomeResponse>): Promise<HomeResponse> {
+  const ctx = contextFromHeaders(request.headers);
+  const config = getServerConfig();
+  const headers: Record<string, string> = {
+    'x-homestream-context': JSON.stringify(ctx),
+    'accept-language': ctx.language,
+    'x-homestream-provider-revision': createHash('sha256').update(JSON.stringify([config.tmdbApiKey, config.traktClientId, config.traktEnabled])).digest('hex'),
+    'x-homestream-build-version': '2',
+  };
+  const fresh = latestFeedBuild(profile, headers, 5 * 60000);
+  if (fresh) return fresh;
+  const previous = latestFeedBuild(profile, headers);
+  const id = enqueueFeedBuild(profile, headers);
+  if (previous) return previous;
+  if (coldFallback) return coldFallback();
+  for (let attempt = 0; attempt < 120; attempt++) {
+    if (request.signal.aborted) throw new Error('Request aborted');
+    const result = readFeedBuild(id);
+    if (result) return result;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => { request.signal.removeEventListener('abort', onAbort); resolve(); }, 500);
+      const onAbort = () => { clearTimeout(timer); resolve(); };
+      request.signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  throw new Error('Recommendation worker timed out');
+}
+
+async function utilityHome(request: HttpRequest, profile: string) {
+  const signals = recommendationSignals(profile, contextFromHeaders(request.headers));
   const library = listNativeLibraryItems({ sort: 'recent', limit: 40 }).filter(item => !signals.blocked.has(contentKey(item)) && !signals.failed.has(contentKey(item)));
   const resume = mergeResumeItems(getNativeResumeItems(profile, 15), await getStreamResumeItems(profile, 25, false)).filter(item => item.source !== 'youtube');
-  const fallback: HomeResponse = { hero: library[0] || null, heroItems: library.slice(0, 5), sections: [
+  const feed: HomeResponse = { hero: library[0] || null, heroItems: library.slice(0, 5), sections: [
     ...(resume.length ? [{ id: 'continue-watching', title: 'Continue Watching', items: resume }] : []),
     ...(library.length ? [{ id: 'recent-library', title: 'Recently Added to Your Library', items: library }] : []),
   ], requestSections: [], isDemoMode: false };
+  return {feed,resume};
+}
+
+async function handleGET(request: HttpRequest) {
+  const sizeRaw = request.nextUrl.searchParams.get('pageSize');
+  if (!sizeRaw) {
+    // Legacy clients still receive the full response, but must not build it in
+    // the playback HTTP process when a dedicated worker is configured.
+    if (process.env.RECOMMENDATION_WORKER !== 'external') return buildHome(request);
+    const profile = await resolveProfileId(request.nextUrl.searchParams.get('userId') || request.cookies.get('homeflix_profile_id')?.value) || 'default';
+    return HttpResponse.json(await preparedHome(request, profile, async () => ({...(await utilityHome(request,profile)).feed,recommendationsPending:true})), {headers:{'Cache-Control':'no-store'}});
+  }
+  const size = Number(sizeRaw);
+  if (!Number.isInteger(size) || size < 1 || size > 12) return HttpResponse.json({ error: 'pageSize must be between 1 and 12' }, { status: 400 });
+  const profile = await resolveProfileId(request.nextUrl.searchParams.get('userId') || request.cookies.get('homeflix_profile_id')?.value) || 'default';
+  const {feed:fallback,resume} = await utilityHome(request,profile);
   if (request.nextUrl.searchParams.get('utilityOnly') === '1') return HttpResponse.json({ ...fallback, sections: fallback.sections.filter(row => row.id === 'continue-watching') }, {headers:{'Cache-Control':'no-store'}});
   const scope = JSON.stringify([process.env.DATA_DIR || '', profile]);
   try {
     const page = await homeFeedPage(scope, size, async () => {
       if (process.env.RECOMMENDATION_WORKER === 'external') {
-        const headers = Object.fromEntries(['accept-language', 'user-agent', 'x-homestream-context'].flatMap(name => request.headers.get(name) ? [[name, request.headers.get(name)!]] : []));
-        const config = getServerConfig();
-        headers['x-homestream-provider-revision'] = createHash('sha256').update(JSON.stringify([config.tmdbApiKey, config.traktClientId, config.traktEnabled])).digest('hex');
-        headers['x-homestream-build-version'] = '2';
-        const fresh = latestFeedBuild(profile, headers, 5 * 60000);
-        if (fresh) return fresh;
-        const previous = latestFeedBuild(profile, headers);
-        const id = enqueueFeedBuild(profile, headers);
-        if (previous) return previous;
-        for (let attempt = 0; attempt < 120; attempt++) {
-          const result = readFeedBuild(id);
-          if (result) return result;
-          await new Promise(resolve => setTimeout(resolve, 500));
-        }
-        throw new Error('Recommendation worker timed out');
+        return preparedHome(request, profile);
       }
       const response = await buildHome(request);
       if (!response.ok) throw new Error('Media feed unavailable');

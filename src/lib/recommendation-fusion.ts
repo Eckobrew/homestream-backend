@@ -1,6 +1,6 @@
 import type { MediaItem } from '@/types';
 
-export type SuggestionSource = 'tmdb_recommendations' | 'tmdb_similarity' | 'tmdb_discovery' | 'metadata' | 'trakt' | 'household' | 'library';
+export type SuggestionSource = 'tmdb_recommendations' | 'tmdb_similarity' | 'tmdb_discovery' | 'metadata' | 'trakt' | 'household' | 'library' | 'local_two_tower' | 'collaborative_ease';
 export interface CandidateList { source: SuggestionSource; items: MediaItem[]; }
 export const candidateKey = (item: MediaItem) => item.tmdbId ? `${item.type === 'Movie' ? 'Movie' : 'Series'}:${item.tmdbId}` : item.id;
 const stopWords = new Set('a an the of to and in on at for with by from is are was were his her their its as that this who when into after but has have he she they it be been will must'.split(' '));
@@ -24,6 +24,31 @@ export function metadataSimilarity(item: MediaItem, seeds: MediaItem[]): number 
   }
   return best;
 }
+export function mergeMediaItem(base: MediaItem, incoming: MediaItem): MediaItem {
+  // Prefer playable library records without losing artwork or metadata already fetched.
+  const incomingWins = incoming.source === 'native' && base.source !== 'native';
+  const preferred = incomingWins ? incoming : base;
+  const fallback = incomingWins ? base : incoming;
+  return {
+    ...fallback,
+    ...preferred,
+    posterUrl: preferred.posterUrl || fallback.posterUrl || '',
+    backdropUrl: preferred.backdropUrl || fallback.backdropUrl || '',
+    overview: (preferred.overview || '').length >= (fallback.overview || '').length
+      ? (preferred.overview || '')
+      : (fallback.overview || ''),
+    durationMinutes: preferred.durationMinutes ?? fallback.durationMinutes,
+    communityRating: preferred.communityRating ?? fallback.communityRating,
+    genres: preferred.genres?.length ? preferred.genres : (fallback.genres || []),
+    vibes: preferred.vibes?.length ? preferred.vibes : fallback.vibes,
+    mood: preferred.mood || fallback.mood,
+    pacing: preferred.pacing || fallback.pacing,
+    aiReason: preferred.aiReason || fallback.aiReason,
+    cognitiveLoad: preferred.cognitiveLoad || fallback.cognitiveLoad,
+    endingType: preferred.endingType || fallback.endingType,
+    aiHook: preferred.aiHook || fallback.aiHook,
+  };
+}
 /** Reciprocal rank fusion: duplicate seeds/pages cannot manufacture extra source votes. */
 export function fuseCandidates(lists: CandidateList[], weights: Partial<Record<SuggestionSource, number>> = {}, seeds: MediaItem[] = []) {
   const candidates = new Map<string, { item: MediaItem; ranks: Map<SuggestionSource, number> }>();
@@ -35,8 +60,7 @@ export function fuseCandidates(lists: CandidateList[], weights: Partial<Record<S
       seen.add(key);
       let entry = candidates.get(key);
       if (!entry) { entry = { item, ranks: new Map() }; candidates.set(key, entry); }
-      // Prefer playable library records without losing canonical identity.
-      if (item.source === 'native') entry.item = item;
+      else entry.item = mergeMediaItem(entry.item, item);
       entry.ranks.set(list.source, Math.min(entry.ranks.get(list.source) ?? Infinity, index));
     }
   }

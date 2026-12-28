@@ -1,4 +1,4 @@
-import { observationDatabase } from './observations';
+import { observationDatabase, pruneUnobservedExposures } from './observations';
 import { resetRankingEvaluation } from './ranking-evaluation-store';
 import { randomUUID } from 'node:crypto';
 import { readState, stateDatabase } from '@/state/database';
@@ -110,6 +110,7 @@ export function ensureRegistryTables() {
 
       CREATE TABLE IF NOT EXISTS recommender_replay_context (
         replay_id INTEGER PRIMARY KEY, item_embedding TEXT, user_embedding TEXT, opportunity TEXT NOT NULL DEFAULT '');
+      CREATE INDEX IF NOT EXISTS idx_rec_replay_opp ON recommender_replay_context(opportunity);
       CREATE TABLE IF NOT EXISTS recommender_replay (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         profile_id TEXT NOT NULL,
@@ -439,6 +440,58 @@ export function sampleReplayBatch(profileId: string, label: 0 | 1, limit: number
   }));
 }
 
+export function sampleOpportunityReplayPairs(profileId: string, label: 0 | 1, opportunity: string, limit: number): Array<{
+  contentKey: string;
+  rowId: string;
+  label: 0 | 1;
+  sampleWeight: number;
+  features: number[];
+  itemEmb: number[] | null;
+  userCentroid: number[] | null;
+  opportunity: string;
+}> {
+  if (!opportunity) return [];
+  const db = ensureRegistryTables();
+  const rows = db.prepare(
+    'SELECT r.*,c.item_embedding,c.user_embedding,c.opportunity FROM recommender_replay r JOIN recommender_replay_context c ON c.replay_id=r.id WHERE r.profile_id=? AND r.label=? AND c.opportunity=? ORDER BY RANDOM() LIMIT ?',
+  ).all(profileId, label, opportunity, limit) as Array<{
+    content_key: string; row_id: string; label: number; sample_weight: number; features_json: string;
+    item_embedding: string | null; user_embedding: string | null; opportunity: string | null;
+  }>;
+  return rows.map(r => ({
+    contentKey: r.content_key,
+    rowId: r.row_id,
+    label: r.label ? 1 : 0,
+    sampleWeight: r.sample_weight,
+    features: JSON.parse(r.features_json) as number[],
+    itemEmb: r.item_embedding ? JSON.parse(r.item_embedding) : null,
+    userCentroid: r.user_embedding ? JSON.parse(r.user_embedding) : null,
+    opportunity: r.opportunity || '',
+  }));
+}
+
+export function loadProfileExposureCounts(profileId: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  const db = ensureRegistryTables();
+  const pid = (profileId || 'default').trim() || 'default';
+  const cutoff = Date.now() - 14 * 86_400_000;
+  try {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommender_exposures'").get()) {
+      const rows = db.prepare('SELECT content_key, COUNT(*) n FROM recommender_exposures WHERE profile_id=? AND created_at>? GROUP BY content_key')
+        .all(pid, cutoff) as Array<{ content_key: string; n: number }>;
+      for (const r of rows) counts.set(r.content_key, Number(r.n || 0));
+    }
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_activity'").get()) {
+      const rows = db.prepare('SELECT content_key, impressions FROM recommendation_activity WHERE profile_id=? AND impressions>0')
+        .all(pid) as Array<{ content_key: string; impressions: number }>;
+      for (const r of rows) counts.set(r.content_key, (counts.get(r.content_key) || 0) + Number(r.impressions || 0));
+    }
+  } catch {
+    // Missing exposure history simply treats items as unexplored.
+  }
+  return counts;
+}
+
 export function pruneEventLog(): void {
   const db = ensureRegistryTables();
   observationDatabase();
@@ -448,9 +501,7 @@ export function pruneEventLog(): void {
     SELECT o.id FROM recommender_observations o JOIN recommender_observation_state s ON s.observation_id=o.id
     ORDER BY o.id DESC LIMIT -1 OFFSET 50000)`).run();
   db.exec('DELETE FROM recommender_observation_state WHERE observation_id NOT IN (SELECT id FROM recommender_observations)');
-  db.prepare(`DELETE FROM recommender_exposures WHERE rowid IN (SELECT e.rowid FROM recommender_exposures e
-    WHERE NOT EXISTS(SELECT 1 FROM recommender_observations o WHERE o.profile_id=e.profile_id AND o.recommendation_id=e.recommendation_id AND o.content_key=e.content_key)
-    ORDER BY e.created_at DESC LIMIT -1 OFFSET 20000)`).run();
+  pruneUnobservedExposures(db);
   const count = Number((db.prepare('SELECT COUNT(*) n FROM recommender_events').get() as { n: number }).n || 0);
   if (count > MAX_EVENTS_RETAINED) {
     db.prepare('DELETE FROM recommender_events WHERE id NOT IN (SELECT id FROM recommender_events ORDER BY id DESC LIMIT ?)').run(MAX_EVENTS_RETAINED);

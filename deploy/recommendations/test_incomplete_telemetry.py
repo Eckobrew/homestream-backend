@@ -15,6 +15,7 @@ class TelemetryTests(unittest.TestCase):
                 self.assertEqual(args[2], '109')
                 return filesystem
             self.assertEqual(args[-1], 'pve/data')
+            self.assertEqual(args[-2], '--')
             return json.dumps({'report': [{'lv': [{'lv_size': '1000', 'data_percent': used,
                                                   'metadata_percent': metadata, 'segtype': kind}]}]})
         return module.measure(109, 'pve/data', execute=execute, now=lambda: 1234.5)

@@ -5,7 +5,9 @@ import {contentKey,historyProfileId,recommendationSignals} from '@/lib/recommend
 import {metadataSimilarity} from '@/lib/recommendation-fusion';
 import {evidenceBoost,evidenceFor} from '@/lib/recommendation-enrichment';
 import {standaloneRecommender} from './engine';
+import {collaborativeScoresForKeys} from './collaborative';
 import {exposure,observationDatabase} from './observations';
+import {gpuSimilarForSeed} from './llm-ultimate';
 
 /** One system-wide boundary. Providers supply candidates; policy and learning remain profile-scoped. */
 export const systemRecommender={
@@ -22,10 +24,31 @@ export const systemRecommender={
     }
     const scores=new Map(items.map((item,index)=>[contentKey(item),1/(index+1)]));
     const support=new Map(items.map(item=>[contentKey(item),metadataSimilarity(item,seed?[seed]:[])+evidenceBoost(evidenceFor(contentKey(item)),item,signals)]));
-    return standaloneRecommender.indexAndScoreFeed(pid,[{id:`related-${seed?.id||'catalog'}`,title:'Related titles',items}],{
+    if(seed?.tmdbId){
+      try{
+        const seedSignals={...signals,recentItems:[seed],ratedItems:[]};
+        const cf=collaborativeScoresForKeys(seedSignals,items.map(contentKey),{isKids:isKidsProfile(pid),profileId:pid});
+        for(const [k,v] of cf.entries()) support.set(k,(support.get(k)||0)+v.score*0.6);
+      }catch{/* collaborative enrichment is optional */}
+    }
+    if(seed){
+      try{
+        const gpuSim=gpuSimilarForSeed(contentKey(seed),items.map(contentKey));
+        for(const [k,v] of gpuSim.entries()) support.set(k,(support.get(k)||0)+v*0.7);
+      }catch{/* GPU embeddings are optional */}
+    }
+    const scored=standaloneRecommender.indexAndScoreFeed(pid,[{id:`related-${seed?.id||'catalog'}`,title:'Related titles',items}],{
       signals,fusionScores:scores,metadataSupport:support,evaluateLocal:false,
       fusionSources:new Map(items.map(item=>[contentKey(item),[item.source==='native'?'library':'tmdb_recommendations']])),
     })[0]?.items||[];
+    if(standaloneRecommender.getStageConfig().stage!=='shadow' && standaloneRecommender.isEligibleForLive(pid)){
+      return [...scored].map((item,idx)=>{
+        const seedSim=1-idx/Math.max(1,scored.length);
+        const neural=(item.matchPercentage??70)/100;
+        return {item,idx,rankScore:0.6*seedSim+0.4*neural};
+      }).sort((a,b)=>b.rankScore-a.rankScore||a.idx-b.idx).map(e=>e.item);
+    }
+    return scored;
   },
   /** Automated policy choices are diagnostics, NEVER positive user-training labels. */
   recordPolicyCandidate(profile:string,item:MediaItem,baseline:number):void{

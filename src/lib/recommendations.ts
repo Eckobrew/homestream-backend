@@ -3,6 +3,10 @@ import { enrichCandidates } from './recommendation-enrichment';
 import { semanticShadowScores, semanticSupport } from './recommendation-semantic';
 import { rememberOnlineCandidates } from './recommendation-online-ranker';
 import { systemRecommender } from '@/recommender/system';
+import { retrieveCollaborativeCandidates } from '@/recommender/collaborative';
+import { buildDynamicMicroRows } from '@/recommender/slate';
+import { getKidsWarnedKeys } from '@/recommender/llm-critic';
+import { computeWatchTogetherBlend } from '@/recommender/llm-ultimate';
 import { TraktSuggestions } from './trakt';
 import { getServerConfig } from './config';
 import { fuseCandidates, type CandidateList } from './recommendation-fusion';
@@ -81,6 +85,98 @@ function stableHash(input: string): number {
     h = Math.imul(h, 16777619);
   }
   return (h >>> 0) / 4294967295;
+}
+
+function hydrateCatalogMetadata(items: MediaItem[]): MediaItem[] {
+  if (!items.length) return items;
+  try {
+    const db = stateDatabase();
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommender_catalog'").get()) return items;
+    const keys = [...new Set(items.filter(i => !i.posterUrl || !i.backdropUrl || !i.overview).map(contentKey))];
+    if (!keys.length) return items;
+    const metaByKey = new Map<string, {
+      overview: string; runtime_minutes: number | null; community_rating: number | null;
+      poster_url: string | null; backdrop_url: string | null;
+    }>();
+    for (let offset = 0; offset < keys.length; offset += 200) {
+      const chunk = keys.slice(offset, offset + 200);
+      const rows = db.prepare(
+        `SELECT content_key, overview, runtime_minutes, community_rating, poster_url, backdrop_url
+         FROM recommender_catalog WHERE content_key IN (${chunk.map(() => '?').join(',')})`,
+      ).all(...chunk) as Array<{
+        content_key: string; overview: string; runtime_minutes: number | null;
+        community_rating: number | null; poster_url: string | null; backdrop_url: string | null;
+      }>;
+      for (const r of rows) metaByKey.set(r.content_key, r);
+    }
+    return items.map(item => {
+      const meta = metaByKey.get(contentKey(item));
+      if (!meta) return item;
+      return {
+        ...item,
+        posterUrl: item.posterUrl || meta.poster_url || '',
+        backdropUrl: item.backdropUrl || meta.backdrop_url || '',
+        overview: item.overview || meta.overview || '',
+        durationMinutes: item.durationMinutes ?? (meta.runtime_minutes ?? undefined),
+        communityRating: item.communityRating ?? (meta.community_rating ?? undefined),
+      };
+    });
+  } catch {
+    return items;
+  }
+}
+
+export async function backfillMissingArtworkFromTmdb(tmdb: TmdbClient, items: MediaItem[], maxLookups = 8): Promise<MediaItem[]> {
+  if (!tmdb.isConfigured()) return items;
+  const targets = [...new Map(
+    items.filter(i => i.tmdbId && !i.posterUrl && !i.backdropUrl).map(i => [contentKey(i), i]),
+  ).values()].slice(0, maxLookups);
+  if (!targets.length) return items;
+
+  const fetched = new Map<string, MediaItem>();
+  await Promise.all(targets.map(async item => {
+    const details = await withTimeout(
+      item.type === 'Series' ? tmdb.getTvDetails(item.tmdbId!) : tmdb.getMovieDetails(item.tmdbId!),
+      null,
+      2500,
+    );
+    if (details && (details.posterUrl || details.backdropUrl)) {
+      fetched.set(contentKey(item), details);
+    }
+  }));
+  if (!fetched.size) return items;
+
+  try {
+    const db = stateDatabase();
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommender_catalog'").get()) {
+      const upd = db.prepare(
+        `UPDATE recommender_catalog
+         SET poster_url = COALESCE(NULLIF(poster_url, ''), ?),
+             backdrop_url = COALESCE(NULLIF(backdrop_url, ''), ?),
+             overview = CASE WHEN length(overview) < length(?) THEN ? ELSE overview END
+         WHERE content_key = ?`,
+      );
+      for (const [k, d] of fetched.entries()) {
+        const ov = (d.overview || '').slice(0, 4000);
+        upd.run(d.posterUrl || null, d.backdropUrl || null, ov, ov, k);
+      }
+    }
+  } catch {
+    // Best-effort catalog artwork backfill.
+  }
+
+  return items.map(item => {
+    const d = fetched.get(contentKey(item));
+    if (!d) return item;
+    return {
+      ...item,
+      posterUrl: item.posterUrl || d.posterUrl || '',
+      backdropUrl: item.backdropUrl || d.backdropUrl || '',
+      overview: item.overview || d.overview || '',
+      durationMinutes: item.durationMinutes ?? d.durationMinutes,
+      communityRating: item.communityRating ?? d.communityRating,
+    };
+  });
 }
 
 function withTimeout<T>(promise: Promise<T>, fallback: T, ms = 2200): Promise<T> {
@@ -484,18 +580,93 @@ export class SmartRecommendationEngine {
       .filter(item => savedIds.has(item.id)).flatMap(item => item.genres);
     const learnedGenres = [...signals.genreWeights].filter(([, weight]) => weight > 0).sort((a, b) => b[1] - a[1]).map(([genre]) => genre);
     const preferredGenres = [...new Map([...learnedGenres, ...savedGenres, ...genres].map(genre => [genre.toLowerCase(), genre])).values()].slice(0, 10);
+    const localTwoTowerItems: MediaItem[] = [];
+    if (systemRecommender.getStageConfig().stage !== 'shadow' && systemRecommender.isEligibleForLive(userId || 'default')) {
+      try {
+        const preview = systemRecommender.previewRetrieval(userId || 'default', 40);
+        for (const c of preview.candidates) {
+          const tmdbKey = `${c.mediaType}:${c.tmdbId}`;
+          const local = ctx.byTmdbKey.get(tmdbKey);
+          localTwoTowerItems.push(local || {
+            id: `tmdb-${c.mediaType}-${c.tmdbId}`,
+            tmdbId: c.tmdbId,
+            type: c.mediaType === 'tv' ? 'Series' : 'Movie',
+            title: c.title,
+            year: c.year ?? undefined,
+            genres: c.genres,
+            overview: '',
+            communityRating: c.communityRating ?? undefined,
+            posterUrl: '',
+            backdropUrl: '',
+            source: c.isLocal ? 'native' : 'tmdb',
+            status: c.isLocal ? 'available' : 'not_requested',
+          });
+        }
+      } catch {
+        // Live local retrieval failures must never break feed generation.
+      }
+    }
+    const cfMediaItems: MediaItem[] = [];
+    try {
+      const cfCandidates = retrieveCollaborativeCandidates(signals, { limit: 40, isKids: isKidsMode, profileId: userId || 'default' });
+      for (const c of cfCandidates) {
+        const tmdbKey = `${c.mediaType}:${c.tmdbId}`;
+        const local = ctx.byTmdbKey.get(tmdbKey);
+        cfMediaItems.push(local || {
+          id: `tmdb-${c.mediaType}-${c.tmdbId}`,
+          tmdbId: c.tmdbId,
+          type: c.mediaType === 'tv' ? 'Series' : 'Movie',
+          title: c.title,
+          year: c.year ?? undefined,
+          genres: c.genres,
+          overview: '',
+          communityRating: c.communityRating ?? undefined,
+          posterUrl: '',
+          backdropUrl: '',
+          source: c.isLocal ? 'native' : 'tmdb',
+          status: c.isLocal ? 'available' : 'not_requested',
+        });
+      }
+    } catch {
+      // Collaborative lookup failures must never break feed generation.
+    }
+    const hydratedTwoTower = await backfillMissingArtworkFromTmdb(this.tmdb, hydrateCatalogMetadata(localTwoTowerItems), 8);
+    const readyTwoTower = hydratedTwoTower.filter(i => i.source === 'native' || i.posterUrl || i.backdropUrl);
+    const hydratedCf = await backfillMissingArtworkFromTmdb(this.tmdb, hydrateCatalogMetadata(cfMediaItems), 8);
+    const readyCf = hydratedCf.filter(i => i.source === 'native' || i.posterUrl || i.backdropUrl);
     const lists: CandidateList[] = [
       ...[...seedRows, ...watchlistRows, ...likedRows].map(row => ({ source: 'tmdb_recommendations' as const, items: row.items })),
       ...genreRows.map(row => ({ source: this.tmdb.isConfigured() ? 'tmdb_discovery' as const : 'library' as const, items: row.items })),
       { source: 'tmdb_discovery', items: trending }, { source: 'library', items: ctx.libraryItems },
+      ...(readyCf.length ? [{ source: 'collaborative_ease' as const, items: readyCf }] : []),
+      ...(readyTwoTower.length ? [{ source: 'local_two_tower' as const, items: readyTwoTower }] : []),
       ...(isKidsMode ? [] : [{ source: 'household' as const, items: enriched.filter((item): item is MediaItem => Boolean(item) && signals.peerItems.some(peer => contentKey(peer) === contentKey(item!))) }]),
       { source: 'tmdb_similarity', items: extra.similar }, { source: 'metadata', items: extra.metadata }, { source: 'trakt', items: extra.trakt },
     ];
     const fusion = fuseCandidates(lists, sourceWeights(userId || 'default'), [...extra.seeds, ...signals.ratedItems]);
-    const ranked = this.rankAndMix(fusion.items, preferredGenres, ctx, `${userId}:pool`, 2000, false, isKidsMode);
+    const kidsWarned = isKidsMode ? (() => { try { return getKidsWarnedKeys(); } catch { return new Set<string>(); } })() : new Set<string>();
+    const safePool = isKidsMode && kidsWarned.size > 0
+      ? fusion.items.filter(item => !kidsWarned.has(contentKey(item)))
+      : fusion.items;
+    const ranked = this.rankAndMix(safePool, preferredGenres, ctx, `${userId}:pool`, 2000, false, isKidsMode);
     const [metadataSupport, semantic] = await Promise.all([enrichCandidates(ranked,this.tmdb,signals).catch(()=>new Map<string,number>()),semanticSupport(ranked,signals,userId||'default').catch(()=>new Map<string,number>())]);
     const support = new Map(ranked.map(item=>[contentKey(item),(metadataSupport.get(contentKey(item))||0)+(semantic.get(contentKey(item))||0)]));
     const year = new Date().getFullYear();
+    const activePid = userId || 'default';
+    const watchTogetherRows: RecommendationRow[] = (() => {
+      try {
+        const allProfiles = readState<UserProfile[]>('profiles', []);
+        const other = allProfiles.find(p => (p.historyUserId || p.id) !== activePid);
+        if (!other) return [];
+        const otherPid = other.historyUserId || other.id;
+        const blend = computeWatchTogetherBlend(activePid, otherPid, { limit: 15 });
+        if (blend.items.length < 5) return [];
+        const slug = otherPid.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 24) || 'peer';
+        return [{ purpose: 'personal', id: `recommended-narrow-watch-together-${slug}`, title: blend.title, items: blend.items }];
+      } catch {
+        return [];
+      }
+    })();
     const proposals: RecommendationRow[] = isKidsMode
       ? [
           { purpose: 'personal', id: 'recommended-for-you', title: 'Recommended for You', items: ranked },
@@ -511,6 +682,8 @@ export class SmartRecommendationEngine {
           { purpose: 'library', id: 'recommended-library', title: 'Discover Your Library', items: ranked.filter(i => i.source === 'native') },
           ...genreRows,
           ...buildKidsNarrowRows(ranked),
+          ...buildDynamicMicroRows(ranked, signals, { isKids: true, cfItems: readyCf, profileId: activePid }),
+          ...watchTogetherRows,
           { purpose: 'trending', id: 'recommended-trending', title: 'Popular for Kids', items: trending },
         ]
       : [
@@ -529,6 +702,8 @@ export class SmartRecommendationEngine {
           { purpose: 'library', id: 'recommended-library', title: 'Discover Your Library', items: ranked.filter(i => i.source === 'native') },
           ...genreRows,
           ...buildNarrowRows(ranked),
+          ...buildDynamicMicroRows(ranked, signals, { isKids: false, cfItems: readyCf, profileId: activePid }),
+          ...watchTogetherRows,
           { purpose: 'trending', id: 'recommended-trending', title: 'Trending This Week', items: trending },
           { purpose: 'classic', id: 'recommended-classics', title: 'Rediscover the Classics', items: ranked.filter(i => i.year && i.year < year - 20) },
         ];

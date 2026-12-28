@@ -151,3 +151,48 @@ test('adult household prior warm-starts new adult profiles while kids profiles s
   assert.equal(leo.weights.find(w => w.feature === 'local')!.weight, KIDS_PRIOR_WEIGHTS.local);
   assert.equal(kidsPrior.updates, 0);
 });
+
+test('v1 online ranker uses observedAt timestamps, smooth features, neutral missing ratings, and reports positiveBrier', async () => {
+  const { extractCandidateFeatures } = await import('@/lib/recommendation-online-ranker');
+  const profile = 'v1-features-test';
+  const signals = recommendationSignals(profile);
+  signals.genreWeights.set('thriller', 10);
+
+  const singleGenre = mkItem(901, ['Thriller'], 2025, 0);
+  const multiGenre = mkItem(902, ['Thriller', 'Drama', 'Mystery'], 2021, 5.0);
+  const oldItem = mkItem(903, ['Comedy'], 2005, 8.0);
+  const fSingle = extractCandidateFeatures(singleGenre, {
+    signals, fusionScore: 0.5, maxFusionScore: 1, metadataSupport: 0, semanticSimilarity: 0.5, maxGenreWeight: 10, currentYear: 2026,
+  });
+  const fMulti = extractCandidateFeatures(multiGenre, {
+    signals, fusionScore: 0.5, maxFusionScore: 1, metadataSupport: 0, semanticSimilarity: 0.5, maxGenreWeight: 10, currentYear: 2026,
+  });
+  const fOld = extractCandidateFeatures(oldItem, {
+    signals, fusionScore: 0.5, maxFusionScore: 1, metadataSupport: 0, semanticSimilarity: 0.5, maxGenreWeight: 10, currentYear: 2026,
+  });
+
+  // Neutral missing rating (0.35) vs 5.0 rating (0.0)
+  assert.equal(fSingle.community, 0.35);
+  assert.equal(fMulti.community, 0);
+  // Multi-genre blend avoids brutal 1/3 dilution (0.6*1 + 0.4*1 = 1.0 vs 0.6*1 + 0.4*(1/3) = 0.733)
+  assert.ok(fMulti.genre > 0.7, `multi-genre affinity should not collapse to 1/3 (got ${fMulti.genre})`);
+  // Smooth continuous recency decay
+  assert.ok(fSingle.recency > fMulti.recency && fMulti.recency > fOld.recency && fOld.recency > 0);
+
+  // Backdated observedAt settles immediately when >15m ago
+  const rows: MediaRowSection[] = [{ id: 'recommended-for-you', title: 'Picks', items: [singleGenre, multiGenre] }];
+  rememberOnlineCandidates(profile, rows, {
+    signals,
+    fusionScores: new Map([['Movie:901', 0.8], ['Movie:902', 0.4]]),
+    metadataSupport: new Map(),
+    semanticScores: new Map(),
+  });
+  const twentyMinAgo = Date.now() - 20 * 60_000;
+  recordOnlineOutcome(profile, 'Movie:902', { id: 'old-obs', rowId: 'recommended-for-you', artwork: '' }, 'impression', 0, undefined, twentyMinAgo);
+  recordOnlineOutcome(profile, 'Movie:901', { id: 'pos-obs', rowId: 'recommended-for-you', artwork: '' }, 'play', 0, undefined, twentyMinAgo);
+  assert.equal(processPendingOnlineNegatives(Date.now(), 25), 1, 'backdated impression should settle immediately');
+
+  const diag = onlineRankerDiagnostics([{ id: profile, name: 'V1 Test' }]);
+  const entry = diag.profiles.find(p => p.profile === 'V1 Test')!;
+  assert.ok(entry.positiveBrier !== null && entry.positiveBrier >= 0 && entry.positiveBrier <= 1, 'positiveBrier should be reported');
+});

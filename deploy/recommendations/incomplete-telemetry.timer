@@ -5,7 +5,7 @@ Description=Refresh HomeStream incomplete storage telemetry
 OnBootSec=20s
 OnUnitActiveSec=20s
 AccuracySec=1s
-Unit=homestream-incomplete-telemetry.service
+Unit=incomplete-telemetry.service
 
 [Install]
 WantedBy=timers.target

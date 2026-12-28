@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { stateDatabase } from '@/state/database';
+import type { DatabaseSync } from 'node:sqlite';
+import { stateDatabase, stateWriteBatches } from '@/state/database';
 import type { RecommendationOrigin } from '@/lib/recommendation-signals';
 import { MODEL_SCHEMA_VERSION } from './types';
 
@@ -19,6 +20,10 @@ export function observationDatabase() {
         id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, recommendation_id TEXT NOT NULL,
         content_key TEXT NOT NULL, row_id TEXT NOT NULL, event_type TEXT NOT NULL,
         watch_seconds REAL NOT NULL, created_at INTEGER NOT NULL, dedupe_key TEXT NOT NULL UNIQUE);
+      CREATE INDEX IF NOT EXISTS recommender_observation_exposure
+        ON recommender_observations(profile_id,recommendation_id,content_key);
+      CREATE INDEX IF NOT EXISTS recommender_exposure_retention
+        ON recommender_exposures(created_at DESC,profile_id,recommendation_id,content_key);
       CREATE TABLE IF NOT EXISTS recommender_observation_state (
         observation_id INTEGER PRIMARY KEY, processed_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS recommender_training_lock (id INTEGER PRIMARY KEY, token TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -31,6 +36,27 @@ export function observationDatabase() {
     ready.add(db);
   }
   return db;
+}
+
+/** Find expired snapshots as a reader; an empty cleanup must not claim SQLite's writer. */
+export function pruneUnobservedExposures(db: DatabaseSync): number {
+  const expired = db.prepare(`SELECT e.rowid FROM recommender_exposures e
+    WHERE NOT EXISTS(SELECT 1 FROM recommender_observations o WHERE o.profile_id=e.profile_id
+      AND o.recommendation_id=e.recommendation_id AND o.content_key=e.content_key)
+    ORDER BY e.created_at DESC LIMIT -1 OFFSET 20000`).all() as Array<{ rowid: number }>;
+  let removed = 0;
+  // Release the writer between bounded batches instead of deleting a backlog in one transaction.
+  const batches = [];
+  for (let offset = 0; offset < expired.length; offset += 8) batches.push(expired.slice(offset, offset + 8).map(row => row.rowid));
+  stateWriteBatches(db, batches, batch => {
+    // An API observation may arrive after selection. Recheck it atomically before deletion.
+    const result = db.prepare(`DELETE FROM recommender_exposures WHERE rowid IN (${batch.map(() => '?').join(',')})
+      AND NOT EXISTS(SELECT 1 FROM recommender_observations o WHERE o.profile_id=recommender_exposures.profile_id
+        AND o.recommendation_id=recommender_exposures.recommendation_id AND o.content_key=recommender_exposures.content_key)`)
+      .run(...batch);
+    removed += Number(result.changes);
+  });
+  return removed;
 }
 
 /** Immutable data from the precise feed the client received. Unknown legacy IDs are never guessed. */

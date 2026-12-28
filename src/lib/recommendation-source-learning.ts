@@ -1,5 +1,6 @@
 import { exposure } from '@/recommender/observations';
-import { stateDatabase, stateTransaction } from '@/state/database';
+import { stateDatabase, stateWriteBatches } from '@/state/database';
+import type { SQLInputValue } from 'node:sqlite';
 import type { MediaRowSection } from '@/types';
 import { candidateKey, type SuggestionSource } from './recommendation-fusion';
 const initialized = new WeakSet<ReturnType<typeof stateDatabase>>();
@@ -25,12 +26,12 @@ export function rememberCandidateSources(profile: string, rows: MediaRowSection[
   db.prepare('DELETE FROM recommendation_source_outcomes WHERE updated_at<?').run(now - 90 * 86400000);
   const insert = db.prepare(`INSERT INTO recommendation_candidates VALUES(?,?,?,?,?) ON CONFLICT(profile_id,row_id,content_key)
     DO UPDATE SET sources_json=excluded.sources_json,created_at=excluded.created_at`);
-  stateTransaction(db, () => {
-    for (const row of rows) for (const item of row.items) {
-      const key = candidateKey(item), evidence = sources.get(key);
-      if (evidence?.length) insert.run(profile, row.id, key, JSON.stringify(evidence), now);
-    }
-  });
+  const writes: SQLInputValue[][] = [];
+  for (const row of rows) for (const item of row.items) {
+    const key = candidateKey(item), evidence = sources.get(key);
+    if (evidence?.length) writes.push([profile, row.id, key, JSON.stringify(evidence), now]);
+  }
+  stateWriteBatches(db, writes, values => { insert.run(...values); });
 }
 export function recordSourceOutcome(profile: string, key: string, origin: { id: string; rowId: string }, event: string, seconds: number) {
   const db = database();

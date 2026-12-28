@@ -2,7 +2,7 @@ import { systemRecommender } from '@/recommender/system';
 import { randomUUID } from 'node:crypto';
 import { statfs, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { readState, stateDatabase } from '@/state/database';
+import { readState, stateDatabase, stateTransaction } from '@/state/database';
 import { RadarrClient } from './radarr';
 import { SonarrClient } from './sonarr';
 import { QBittorrentClient, type IncompleteVolumeUsage } from './qbittorrent';
@@ -116,7 +116,7 @@ export interface StorageSnapshot {
 
 export interface AutoRequestDeps {
   radarr?: Pick<RadarrClient, 'isConfigured' | 'getMovieByTmdb' | 'requestMovie' | 'deleteMovie'> & Partial<Pick<RadarrClient,'getMovieByTmdbStrict'>>;
-  sonarr?: Pick<SonarrClient, 'isConfigured' | 'getAllSeries' | 'requestSeries' | 'getSeriesById' | 'unmonitorAndDeleteSeasonFiles'>;
+  sonarr?: Pick<SonarrClient, 'isConfigured' | 'getAllSeries' | 'requestSeries' | 'getSeriesById' | 'unmonitorAndDeleteSeasonFiles'> & Partial<Pick<SonarrClient, 'getAllSeriesStrict'>>;
   qbit?: Pick<QBittorrentClient, 'isConfigured' | 'getDownloadingTorrents'> & Partial<Pick<QBittorrentClient, 'getIncompleteVolumeUsage'>>;
   tmdb?: Pick<TmdbClient, 'isConfigured' | 'getTvdbId' | 'getTvDetails'>;
   getDiskSpace?: () => Promise<{ freeBytes: number; totalBytes: number; mountPath: string }>;
@@ -653,6 +653,94 @@ export async function runAutoStorageCleanup(
   return { evicted, freedBytes };
 }
 
+async function reconcileAutoRequestReservations(
+  db: ReturnType<typeof stateDatabase>,
+  tmdb: NonNullable<AutoRequestDeps['tmdb']>,
+  sonarr: NonNullable<AutoRequestDeps['sonarr']>,
+  radarr: NonNullable<AutoRequestDeps['radarr']>,
+  now: number,
+  ownsLease: () => boolean,
+): Promise<Array<{ media_key: string; bytes: number; created: number }>> {
+  const rows = db.prepare('SELECT media_key, bytes, created FROM auto_request_reservations').all() as Array<{
+    media_key: string; bytes: number; created: number;
+  }>;
+  if (!rows.length) return [];
+  let sonarrSeries: Awaited<ReturnType<SonarrClient['getAllSeriesStrict']>> | null | undefined;
+  const remaining: Array<{ media_key: string; bytes: number; created: number }> = [];
+  for (const row of rows) {
+    if (!ownsLease()) {
+      remaining.push(row);
+      continue;
+    }
+    const movieMatch = /^movie:(\d+)$/.exec(row.media_key);
+    if (movieMatch) {
+      const tmdbId = Number(movieMatch[1]);
+      if (!radarr.isConfigured() || typeof radarr.getMovieByTmdbStrict !== 'function') {
+        remaining.push(row);
+        continue;
+      }
+      const movie = await radarr.getMovieByTmdbStrict(tmdbId).catch(() => undefined);
+      if (movie === undefined) {
+        remaining.push(row);
+        continue;
+      }
+      if (movie === null) {
+        db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(row.media_key);
+        continue;
+      }
+      stateTransaction(db, () => {
+        if (!isManuallyRequested('movie', tmdbId)) {
+          db.prepare(`INSERT OR IGNORE INTO auto_managed_media
+            (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
+            VALUES(?,?,?,NULL,?,NULL,?,?,?,?,0,'requested',0,?,0,0)`)
+            .run(row.media_key, 'movie', tmdbId, movie.id || null, movie.title || `Movie ${tmdbId}`, 'default', 'Reconciled from pending auto-request reservation', 0, row.created || now);
+        }
+        db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(row.media_key);
+      });
+      continue;
+    }
+    const tvMatch = /^tv:(\d+):s(\d+)$/.exec(row.media_key);
+    if (tvMatch) {
+      const tmdbId = Number(tvMatch[1]);
+      const season = Number(tvMatch[2]);
+      if (!sonarr.isConfigured() || !tmdb.isConfigured() || typeof sonarr.getAllSeriesStrict !== 'function') {
+        remaining.push(row);
+        continue;
+      }
+      if (sonarrSeries === undefined) {
+        sonarrSeries = await sonarr.getAllSeriesStrict().catch(() => null);
+      }
+      if (!sonarrSeries) {
+        remaining.push(row);
+        continue;
+      }
+      const tvdbId = await tmdb.getTvdbId(tmdbId).catch(() => null);
+      if (typeof tvdbId !== 'number' || tvdbId <= 0) {
+        remaining.push(row);
+        continue;
+      }
+      const existing = sonarrSeries.find(s => s.tvdbId === tvdbId);
+      const monitored = Boolean(existing?.monitored && existing.seasons?.some(s => s.seasonNumber === season && s.monitored));
+      if (!monitored) {
+        db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(row.media_key);
+        continue;
+      }
+      stateTransaction(db, () => {
+        if (!isManuallyRequested('tv', tmdbId)) {
+          db.prepare(`INSERT OR IGNORE INTO auto_managed_media
+            (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,0,'requested',0,?,0,0)`)
+            .run(row.media_key, 'tv', tmdbId, tvdbId, existing?.id ?? null, season, `${existing?.title || `Series ${tmdbId}`} — Season ${season}`, 'default', 'Reconciled from pending auto-request reservation', 0, row.created || now);
+        }
+        db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(row.media_key);
+      });
+      continue;
+    }
+    remaining.push(row);
+  }
+  return remaining;
+}
+
 /**
  * Run one full intelligent auto-requesting + self-maintaining storage cycle.
  * 1) Runs storage cleanup first so space is freed before requesting anything new.
@@ -688,12 +776,17 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
       return { requested, evicted: cleanup.evicted, skippedReason: 'Auto-requesting is disabled' };
     }
 
+    const db = database();
+    const tmdb = deps.tmdb || new TmdbClient();
+    const sonarr = deps.sonarr || new SonarrClient();
+    const radarr = deps.radarr || new RadarrClient();
+
+    const unconfirmed = await reconcileAutoRequestReservations(db, tmdb, sonarr, radarr, now, ownsLease);
     const disk = await (deps.getDiskSpace || measureMediaDiskSpace)();
     const active = listAutoManagedMedia().filter(i => i.state !== 'evicted');
-    const unconfirmed = database().prepare('SELECT media_key, bytes FROM auto_request_reservations').all() as Array<{media_key: string; bytes: number}>;
     const unconfirmedBytes = unconfirmed.reduce((sum, r) => sum + r.bytes, 0);
-    const totalAutoBytes = active.reduce((sum, i) => sum + reservedBytes(i), 0) + unconfirmedBytes;
-    const movieAutoBytes = active
+    let totalAutoBytes = active.reduce((sum, i) => sum + reservedBytes(i), 0) + unconfirmedBytes;
+    let movieAutoBytes = active
       .filter(i => i.mediaType === 'movie')
       .reduce((sum, i) => sum + reservedBytes(i), 0) + unconfirmed.filter(r => r.media_key.startsWith('movie:')).reduce((sum, r) => sum + r.bytes, 0);
 
@@ -705,8 +798,6 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
       observeRecommendation('auto-request', 'budget-full', performance.now() - started);
       return { requested, evicted: cleanup.evicted, skippedReason: `Auto-managed storage reached ${settings.storageBudgetGb} GB budget` };
     }
-
-    const db = database();
 
     // Staggering & separate /incomplete LVM-thin volume guardrails:
     // Keep ample headroom on qBittorrent's /incomplete disk for user requests, torrent streaming, and other downloads.
@@ -770,9 +861,7 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
       (db.prepare("SELECT media_key FROM auto_managed_media WHERE state='evicted' AND evicted_at>?").all(now - 30 * 86_400_000) as Array<{ media_key: string }>).map(r => r.media_key)
     );
     const activeKeys = new Set(active.map(i => i.mediaKey));
-    const tmdb = deps.tmdb || new TmdbClient();
-    const sonarr = deps.sonarr || new SonarrClient();
-    const radarr = deps.radarr || new RadarrClient();
+    const reservedInCycle = new Set(unconfirmed.map(r => r.media_key));
 
     // --- 1. TV Binge Auto-Requesting (real HomeStream streams, NOT bulk Netflix CSV history) ---
     if (settings.tvBingeEnabled && sonarr.isConfigured() && tableExists('recommendation_playback_sessions')) {
@@ -869,15 +958,25 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
           }
 
           if(!ownsLease())return {requested,evicted:cleanup.evicted,skippedReason:'Auto-request lease lost'};
-          if (unconfirmed.some(r => r.media_key === mediaKey)) continue;
+          if (reservedInCycle.has(mediaKey)) continue;
           db.prepare('INSERT INTO auto_request_reservations VALUES(?,?,?)').run(mediaKey, TV_INCOMPLETE_RESERVE_BYTES, now);
-          const res = await sonarr.requestSeries(tvdbId || show.title, [target.season], getServerConfig().sonarrQualityProfileId);
+          reservedInCycle.add(mediaKey);
+          totalAutoBytes += TV_INCOMPLETE_RESERVE_BYTES;
+          let res: Awaited<ReturnType<SonarrClient['requestSeries']>>;
+          try {
+            res = await sonarr.requestSeries(tvdbId || show.title, [target.season], getServerConfig().sonarrQualityProfileId);
+          } catch {
+            continue;
+          }
           if (res.success) {
-            db.prepare(`INSERT OR REPLACE INTO auto_managed_media
-              (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
-              VALUES(?,?,?,?,?,?,?,?,?,?,0,'requested',0,?,?,0)`)
-              .run(mediaKey, 'tv', show.tmdbId, tvdbId ?? null, res.series?.id ?? null, target.season, `${show.title} — Season ${target.season}`, show.profileId, target.reason, show.episodes.size, now, show.lastAt);
-            db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(mediaKey);
+            stateTransaction(db, () => {
+              db.prepare(`INSERT OR REPLACE INTO auto_managed_media
+                (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,0,'requested',0,?,?,0)`)
+                .run(mediaKey, 'tv', show.tmdbId, tvdbId ?? null, res.series?.id ?? null, target.season, `${show.title} — Season ${target.season}`, show.profileId, target.reason, show.episodes.size, now, show.lastAt);
+              db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(mediaKey);
+            });
+            reservedInCycle.delete(mediaKey);
             logEvent('request', mediaKey, `${show.title} — Season ${target.season}`, target.reason, 0, false, now);
             activeKeys.add(mediaKey);
             requested.push(mediaKey);
@@ -984,22 +1083,20 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
             if (projected + MOVIE_INCOMPLETE_RESERVE_BYTES > settings.movieStorageBudgetGb * GIB) break;
           }
           const reason = `Top recommendation (rating ${(cand.item.communityRating || 0).toFixed(1)}, score ${cand.confidence.toFixed(2)})`;
-          if (needsRotation) {
-            let remainingBytes = movieAutoBytes;
-            while (rotatableMovies.length && (remainingBytes + MOVIE_INCOMPLETE_RESERVE_BYTES > settings.movieStorageBudgetGb * GIB || activeMovies >= settings.maxAutoManagedMovies && remainingBytes === movieAutoBytes)) {
-            const toRotate = rotatableMovies.shift()!;
-            const ageDays = Math.max(1, Math.floor((now - toRotate.item.requestedAt) / 86_400_000));
-            const rotReason = toRotate.status.watched
-              ? `Rotated out watched movie to bring in fresher pick: ${cand.item.title}`
-              : `Rotated out after ${ageDays}d to bring in fresher pick: ${cand.item.title}`;
-            const evictedOk = await evictAutoManagedItem(toRotate.item.mediaKey, rotReason, deps, settings.dryRun);
-            if (!evictedOk) return { requested, evicted: cleanup.evicted, skippedReason: 'Movie rotation failed' };
-            cleanup.evicted.push(toRotate.item.mediaKey);
-            remainingBytes -= reservedBytes(toRotate.item);
-            }
-            if (remainingBytes + MOVIE_INCOMPLETE_RESERVE_BYTES > settings.movieStorageBudgetGb * GIB) break;
-          }
           if (settings.dryRun) {
+            if (needsRotation) {
+              let remainingBytes = movieAutoBytes;
+              while (rotatableMovies.length && (remainingBytes + MOVIE_INCOMPLETE_RESERVE_BYTES > settings.movieStorageBudgetGb * GIB || activeMovies >= settings.maxAutoManagedMovies && remainingBytes === movieAutoBytes)) {
+                const toRotate = rotatableMovies.shift()!;
+                const ageDays = Math.max(1, Math.floor((now - toRotate.item.requestedAt) / 86_400_000));
+                const rotReason = toRotate.status.watched
+                  ? `Rotated out watched movie to bring in fresher pick: ${cand.item.title}`
+                  : `Rotated out after ${ageDays}d to bring in fresher pick: ${cand.item.title}`;
+                await evictAutoManagedItem(toRotate.item.mediaKey, rotReason, deps, true);
+                cleanup.evicted.push(toRotate.item.mediaKey);
+                remainingBytes -= reservedBytes(toRotate.item);
+              }
+            }
             logEvent('request', mediaKey, cand.item.title, `${reason} (dry run)`, 0, true, now);
             requested.push(mediaKey);
             moviesRemaining--;
@@ -1007,19 +1104,52 @@ export async function runAutoRequestCycle(deps: AutoRequestDeps = {}): Promise<{
           }
 
           if(!ownsLease())return {requested,evicted:cleanup.evicted,skippedReason:'Auto-request lease lost'};
-          if (unconfirmed.some(r => r.media_key === mediaKey)) continue;
+          if (reservedInCycle.has(mediaKey)) continue;
           db.prepare('INSERT INTO auto_request_reservations VALUES(?,?,?)').run(mediaKey, MOVIE_INCOMPLETE_RESERVE_BYTES, now);
-          const res = await radarr.requestMovie(tmdbId, getServerConfig().radarrQualityProfileId,true);
+          reservedInCycle.add(mediaKey);
+          totalAutoBytes += MOVIE_INCOMPLETE_RESERVE_BYTES;
+          movieAutoBytes += MOVIE_INCOMPLETE_RESERVE_BYTES;
+          let res: Awaited<ReturnType<RadarrClient['requestMovie']>>;
+          try {
+            res = await radarr.requestMovie(tmdbId, getServerConfig().radarrQualityProfileId, true);
+          } catch {
+            continue;
+          }
           if (res.success) {
-            db.prepare(`INSERT OR REPLACE INTO auto_managed_media
-              (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
-              VALUES(?,?,?,NULL,?,NULL,?,?,?,?,0,'requested',0,?,0,0)`)
-              .run(mediaKey, 'movie', tmdbId, res.movie?.id || null, cand.item.title, cand.profileId, reason, cand.confidence, now);
-            db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(mediaKey);
+            stateTransaction(db, () => {
+              db.prepare(`INSERT OR REPLACE INTO auto_managed_media
+                (media_key,media_type,tmdb_id,tvdb_id,arr_id,season_number,title,profile_id,reason,score,pinned,state,size_bytes,requested_at,last_watched_at,evicted_at)
+                VALUES(?,?,?,NULL,?,NULL,?,?,?,?,0,'requested',0,?,0,0)`)
+                .run(mediaKey, 'movie', tmdbId, res.movie?.id || null, cand.item.title, cand.profileId, reason, cand.confidence, now);
+              db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(mediaKey);
+            });
+            reservedInCycle.delete(mediaKey);
             logEvent('request', mediaKey, cand.item.title, reason, 0, false, now);
             activeKeys.add(mediaKey);
             requested.push(mediaKey);
             moviesRemaining--;
+            if (needsRotation) {
+              const initialMovieBytes = movieAutoBytes - MOVIE_INCOMPLETE_RESERVE_BYTES;
+              let remainingBytes = initialMovieBytes;
+              while (rotatableMovies.length && (remainingBytes + MOVIE_INCOMPLETE_RESERVE_BYTES > settings.movieStorageBudgetGb * GIB || (activeMovies >= settings.maxAutoManagedMovies && remainingBytes === initialMovieBytes))) {
+                const toRotate = rotatableMovies.shift()!;
+                const ageDays = Math.max(1, Math.floor((now - toRotate.item.requestedAt) / 86_400_000));
+                const rotReason = toRotate.status.watched
+                  ? `Rotated out watched movie to bring in fresher pick: ${cand.item.title}`
+                  : `Rotated out after ${ageDays}d to bring in fresher pick: ${cand.item.title}`;
+                const evictedOk = await evictAutoManagedItem(toRotate.item.mediaKey, rotReason, deps, false);
+                if (!evictedOk) break;
+                cleanup.evicted.push(toRotate.item.mediaKey);
+                remainingBytes -= reservedBytes(toRotate.item);
+                movieAutoBytes = Math.max(0, movieAutoBytes - reservedBytes(toRotate.item));
+                totalAutoBytes = Math.max(0, totalAutoBytes - reservedBytes(toRotate.item));
+              }
+            }
+          } else if (res.error === 'Movie already exists in Radarr; ownership remains manual') {
+            db.prepare('DELETE FROM auto_request_reservations WHERE media_key=?').run(mediaKey);
+            reservedInCycle.delete(mediaKey);
+            totalAutoBytes = Math.max(0, totalAutoBytes - MOVIE_INCOMPLETE_RESERVE_BYTES);
+            movieAutoBytes = Math.max(0, movieAutoBytes - MOVIE_INCOMPLETE_RESERVE_BYTES);
           }
         }
       }

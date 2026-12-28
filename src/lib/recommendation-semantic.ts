@@ -26,9 +26,39 @@ function database(){const db=stateDatabase();if(!ready.has(db)){db.exec(`CREATE 
  content_key TEXT NOT NULL,model TEXT NOT NULL,text_hash TEXT NOT NULL,vector TEXT NOT NULL,expires INTEGER NOT NULL,
  PRIMARY KEY(content_key,model));
  CREATE TABLE IF NOT EXISTS recommendation_semantic_shadow (profile TEXT PRIMARY KEY,model TEXT NOT NULL,observed INTEGER NOT NULL,candidates INTEGER NOT NULL,scored INTEGER NOT NULL);`);ready.add(db);}return db;}
-export const semanticText=(item:MediaItem)=>item.overview?.trim().length>=40?`${item.overview}\nGenres: ${item.genres.join(', ')}. Themes: ${(item.keywords||[]).join(', ')}.`.slice(0,4000):'';
-const EMBEDDING_TTL_MS = 7 * 86400000;
-const MAX_EMBEDDING_ROWS = 10000;
+export const semanticText=(item:MediaItem)=>{
+  if(!(item.overview?.trim().length>=40))return '';
+  const parts=[`${item.overview}\nGenres: ${item.genres.join(', ')}. Themes: ${(item.keywords||[]).join(', ')}.`];
+  if(item.director?.trim())parts.push(`Director: ${item.director.trim()}.`);
+  const topCast=(item.cast||[]).slice(0,3).map(c=>c?.name?.trim()).filter(Boolean);
+  if(topCast.length)parts.push(`Cast: ${topCast.join(', ')}.`);
+  if(item.year&&item.year>=1880&&item.year<=2100)parts.push(`Era: ${Math.floor(item.year/10)*10}s.`);
+  if(item.originalLanguage?.trim())parts.push(`Language: ${item.originalLanguage.trim()}.`);
+  return parts.join('\n').slice(0,4000);
+};
+const EMBEDDING_TTL_MS = 30 * 86400000;
+const MAX_EMBEDDING_ROWS = 40000;
+const idleUnloadMs = () => {
+  const n = Number(process.env.SEMANTIC_IDLE_UNLOAD_MS || 120_000);
+  return Number.isFinite(n) && n >= 1000 ? n : 120_000;
+};
+let lastUsedAt = 0;
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+function touchSemanticModel(){
+  lastUsedAt = Date.now();
+  if(idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(()=>{ void releaseIdleSemanticModel(false); }, idleUnloadMs());
+  if(typeof idleTimer.unref === 'function') idleTimer.unref();
+}
+export async function releaseIdleSemanticModel(force = false): Promise<boolean> {
+  if(!loaded) return false;
+  if(!force && Date.now() - lastUsedAt < idleUnloadMs()) return false;
+  const current = loaded;
+  loaded = undefined;
+  if(idleTimer){ clearTimeout(idleTimer); idleTimer = undefined; }
+  await current.then(e => e.close()).catch(()=>{});
+  return true;
+}
 export async function embedding(item:MediaItem,encoder:TextEncoder,allowCompute=true):Promise<number[]|null>{
   const text=semanticText(item);if(!text)return null;
   const hash=createHash('sha256').update(text).digest('hex'),key=contentKey(item),db=database();
@@ -65,6 +95,7 @@ export async function warmSemanticStep(limit=8,encoderOverride?:TextEncoder):Pro
   if(!catchupQueue.length)return 0;
   try {
     const encoder=encoderOverride || await (loaded ||= loadSemanticModel(directory!));
+    if(!encoderOverride) touchSemanticModel();
     let computed=0;
     while(catchupQueue.length && computed<limit){
       const item=catchupQueue.shift()!;
@@ -73,6 +104,7 @@ export async function warmSemanticStep(limit=8,encoderOverride?:TextEncoder):Pro
       if(existing)continue;
       if(await embedding(item,encoder,true))computed++;
     }
+    if(!encoderOverride && computed>0) touchSemanticModel();
     if(computed>0){
       const db=database();
       const cached=new Map((db.prepare('SELECT content_key,text_hash FROM recommendation_embeddings WHERE model=? AND expires>?').all(encoder.version,Date.now()) as Array<{content_key:string;text_hash:string}>).map(r=>[r.content_key,r.text_hash]));
@@ -95,6 +127,7 @@ export async function semanticSupport(items:MediaItem[],signals:RecommendationSi
   try {
     loaded ||= loadSemanticModel(directory);
     const encoder=await loaded;
+    touchSemanticModel();
     const seeds=signals.recentItems.filter(item=>!signals.blocked.has(contentKey(item)) && semanticText(item));
     const vectors:number[][]=[],weights:number[]=[];let computed=0;
     const missingSeeds:MediaItem[]=[];

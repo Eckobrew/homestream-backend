@@ -16,6 +16,11 @@ export interface FeatureExtractionContext {
   nowMs?: number;
   evidence?: TitleEvidence[];
   isKids?: boolean;
+  maxPeopleWeight?: number;
+  preferredLangs?: Set<string>;
+  recentCast?: Set<string>;
+  recentDirectors?: Set<string>;
+  recentKeys?: Set<string>;
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
@@ -29,18 +34,27 @@ export function extractFeatures24(item: MediaItem, ctx: FeatureExtractionContext
 
   const fusion = ctx.maxFusionScore > 0 ? clamp(ctx.fusionScore / ctx.maxFusionScore, 0, 1) : 0;
 
-  let genreSum = 0;
-  let genreHits = 0;
+  let posSum = 0;
+  let posMax = 0;
+  let posHits = 0;
+  let negSum = 0;
   for (const g of item.genres || []) {
     const w = ctx.signals.genreWeights.get(g.toLowerCase().trim()) || 0;
     if (w > 0) {
-      genreSum += w;
-      genreHits++;
+      posSum += w;
+      if (w > posMax) posMax = w;
+      posHits++;
+    } else if (w < 0) {
+      negSum += w;
     }
   }
-  const genre = genreHits > 0 && ctx.maxGenreWeight > 0
-    ? clamp(genreSum / (ctx.maxGenreWeight * Math.max(1, Math.min(3, genreHits))), 0, 1)
+  const posScore = posHits > 0 && ctx.maxGenreWeight > 0
+    ? (0.55 * posMax + 0.45 * (posSum / Math.min(3, posHits))) / ctx.maxGenreWeight
     : 0;
+  const negPenalty = negSum < 0 && ctx.maxGenreWeight > 0
+    ? Math.min(0.8, Math.abs(negSum) / (ctx.maxGenreWeight * 2))
+    : 0;
+  const genre = clamp(posScore - negPenalty, 0, 1);
 
   const metadata = clamp(ctx.metadataSupport / 1.5, 0, 1);
   const semanticMax = clamp(ctx.semanticMax, 0, 1);
@@ -75,7 +89,7 @@ export function extractFeatures24(item: MediaItem, ctx: FeatureExtractionContext
 
   const year = item.year || 0;
   const age = year > 1900 ? Math.max(0, currentYear - year) : 10;
-  const recency = clamp(1 - age / 20, 0, 1);
+  const recency = year > 1900 ? clamp(Math.exp(-age / 10), 0, 1) : 0.25;
   const classicAge = year > 1900 && age >= 15 ? clamp((age - 15) / 30, 0, 1) : 0;
 
   const local = item.source === 'native' ? 1 : 0;
@@ -97,31 +111,61 @@ export function extractFeatures24(item: MediaItem, ctx: FeatureExtractionContext
   const rowPosition = clamp(1 / Math.log2(Math.max(2, ctx.rowPosition + 1)), 0, 1);
   const sourceCount = clamp(ctx.sourceCount / 4, 0, 1);
 
-  // Language / regional match against recent viewing seeds
+  // Language / regional match against recent viewing seeds and profile language preference
   const itemLang = (item.originalLanguage || '').toLowerCase();
-  const preferredLangs = new Set(
-    ctx.signals.recentItems.map(r => (r.originalLanguage || '').toLowerCase()).filter(Boolean),
-  );
-  if (preferredLangs.size === 0) preferredLangs.add('en');
+  const preferredLangs = ctx.preferredLangs ?? (() => {
+    const set = new Set(
+      ctx.signals.recentItems.map(r => (r.originalLanguage || '').toLowerCase()).filter(Boolean),
+    );
+    const contextLang = ctx.signals.context?.language?.split('-')[0]?.toLowerCase();
+    if (contextLang) set.add(contextLang);
+    if (set.size === 0) set.add('en');
+    return set;
+  })();
   const languageMatch = itemLang
     ? (preferredLangs.has(itemLang) ? 1 : 0)
     : 0.5;
 
-  // Cast / director affinity against recent watched seeds
-  const recentCast = new Set<string>();
-  const recentDirectors = new Set<string>();
-  for (const r of ctx.signals.recentItems.slice(0, 40)) {
-    for (const c of r.cast || []) if (c?.name) recentCast.add(c.name.toLowerCase());
-    if (r.director) recentDirectors.add(r.director.toLowerCase());
+  // Cast / director affinity using recency/rating-weighted peopleWeights when available
+  const maxPeopleWeight = ctx.maxPeopleWeight ?? (() => {
+    let m = 0;
+    for (const v of ctx.signals.peopleWeights.values()) if (v > m) m = v;
+    return m;
+  })();
+  let castCreator = 0;
+  if (maxPeopleWeight > 0) {
+    let weightedSum = 0;
+    for (const c of (item.cast || []).slice(0, 5)) {
+      if (c?.name) weightedSum += Math.max(0, ctx.signals.peopleWeights.get(c.name.toLowerCase()) || 0);
+    }
+    if (item.director) {
+      weightedSum += 1.5 * Math.max(0, ctx.signals.peopleWeights.get(item.director.toLowerCase()) || 0);
+    }
+    castCreator = clamp(weightedSum / Math.max(maxPeopleWeight * 1.5, 1.5), 0, 1);
+  } else {
+    const recentCast = ctx.recentCast ?? (() => {
+      const s = new Set<string>();
+      for (const r of ctx.signals.recentItems.slice(0, 40)) {
+        for (const c of r.cast || []) if (c?.name) s.add(c.name.toLowerCase());
+      }
+      return s;
+    })();
+    const recentDirectors = ctx.recentDirectors ?? (() => {
+      const s = new Set<string>();
+      for (const r of ctx.signals.recentItems.slice(0, 40)) {
+        if (r.director) s.add(r.director.toLowerCase());
+      }
+      return s;
+    })();
+    let peopleHits = 0;
+    for (const c of item.cast || []) if (c?.name && recentCast.has(c.name.toLowerCase())) peopleHits++;
+    if (item.director && recentDirectors.has(item.director.toLowerCase())) peopleHits += 1.5;
+    castCreator = clamp(peopleHits / 3, 0, 1);
   }
-  let peopleHits = 0;
-  for (const c of item.cast || []) if (c?.name && recentCast.has(c.name.toLowerCase())) peopleHits++;
-  if (item.director && recentDirectors.has(item.director.toLowerCase())) peopleHits += 1.5;
-  const castCreator = clamp(peopleHits / 3, 0, 1);
 
   // Rewatch / familiarity affinity (kids & comfort rewatches)
   const key = contentKey(item);
-  const seenBefore = ctx.signals.recentItems.some(r => contentKey(r) === key);
+  const seenBefore = ctx.recentKeys ? ctx.recentKeys.has(key) : ctx.signals.recentItems.some(r => contentKey(r) === key);
   const rewatchAffinity = seenBefore ? (ctx.isKids ? 1 : 0.35) : 0;
 
   return {

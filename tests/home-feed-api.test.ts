@@ -9,6 +9,43 @@ import { SmartRecommendationEngine } from '@/lib/recommendations';
 import { TmdbClient } from '@/lib/tmdb';
 import type { MediaItem } from '@/types';
 
+test('legacy full-home requests use the external worker without running discovery in the playback API', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'homestream-legacy-worker-'));
+  const previousData = process.env.DATA_DIR, previousWorker = process.env.RECOMMENDATION_WORKER;
+  process.env.DATA_DIR = directory; process.env.RECOMMENDATION_WORKER = 'external';
+  writeState('profiles', [{id:'legacy-viewer',name:'Viewer'}]);
+  writeState('config', {tmdbApiKey:'fixture-key',appName:'Fixture'});
+  const { claimFeedBuild, finishFeedBuild } = await import('@/lib/recommendation-jobs');
+  const original = SmartRecommendationEngine.prototype.getDynamicSections;
+  let inlineBuilds = 0;
+  SmartRecommendationEngine.prototype.getDynamicSections = async () => { inlineBuilds++; return []; };
+  const app = createApp();
+  try {
+    await app.ready();
+    const initial = await app.inject('/api/v1/home?userId=legacy-viewer');
+    assert.equal(initial.statusCode,200);
+    assert.equal(initial.json().recommendationsPending,true,'cold discovery returns a usable fallback without waiting for the worker');
+    let job: ReturnType<typeof claimFeedBuild>;
+    for (let attempt=0;attempt<20;attempt++) {
+      await new Promise(resolve=>setTimeout(resolve,50));
+      job=claimFeedBuild(); if(job)break;
+    }
+    assert.ok(job, 'a worker job is queued for a non-paginated request');
+    finishFeedBuild(job.id,job.lease,{sections:[{id:'prepared',title:'Prepared',items:[]}],isDemoMode:false});
+    const response=await app.inject('/api/v1/home?userId=legacy-viewer');
+    assert.equal(response.statusCode,200);
+    assert.equal(response.json().sections[0].id,'prepared');
+    assert.equal(response.json().nextCursor,undefined,'legacy clients still receive a full feed');
+    assert.equal(inlineBuilds,0);
+  } finally {
+    SmartRecommendationEngine.prototype.getDynamicSections=original;
+    await app.close();closeStateDatabases();
+    if(previousData===undefined)delete process.env.DATA_DIR;else process.env.DATA_DIR=previousData;
+    if(previousWorker===undefined)delete process.env.RECOMMENDATION_WORKER;else process.env.RECOMMENDATION_WORKER=previousWorker;
+    await rm(directory,{recursive:true,force:true});
+  }
+});
+
 test('paged home serves before slow discovery and protects the continuation from another profile', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'homestream-home-feed-api-'));
   const previous = process.env.DATA_DIR; process.env.DATA_DIR = directory;

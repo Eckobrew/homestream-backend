@@ -1,0 +1,8 @@
+[Unit]
+Description=Publish whole-Proxmox-node CPU/RAM/PSI telemetry to HomeStream app container
+After=pve-container@110.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/homestream-host-telemetry --app-ct 110
+TimeoutStartSec=20

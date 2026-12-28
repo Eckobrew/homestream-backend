@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Ensure /opt/homestream/backend data/cache paths are owned by homestream:homestream before enabling.
+User=homestream
+Group=homestream
 WorkingDirectory=/opt/homestream/backend
 EnvironmentFile=-/opt/homestream/backend/.env
 ExecStart=/usr/bin/node dist/recommendation-worker.js
@@ -13,7 +16,8 @@ RestartSec=5
 Nice=10
 CPUQuota=100%
 MemoryMax=768M
-UMask=0077
+NoNewPrivileges=true
+UMask=0027
 
 [Install]
 WantedBy=multi-user.target

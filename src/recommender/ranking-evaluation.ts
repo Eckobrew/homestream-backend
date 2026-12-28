@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { MediaItem, MediaRowSection } from '@/types';
-import type { RecommendationSignals } from '@/lib/recommendation-signals';
+import { contentKey, type RecommendationSignals } from '@/lib/recommendation-signals';
 import { recommendationKey, selectRecommendationRows, type RecommendationRow } from '@/lib/recommendation-rows';
 import { rerankLearnedRow } from './ranking';
+import { rerankLearnedRows2D } from './slate';
 
 export const REPLAY_VERSION = 'homepage-ranking-replay-v1';
 export const OUTCOME_WINDOW_MS = 86400000;
@@ -25,8 +26,9 @@ export interface RankingOutcome { profileId: string; key: string; at: number; st
 
 /** Only fields actually used by homepage ranking; no artwork URLs, full reviews, tokens or embeddings. */
 function rankingItem(item: MediaItem): MediaItem {
-  const { id, type, tmdbId, title, genres, communityRating, source, year, releaseDate, originalLanguage, director, cast } = item;
+  const { id, type, tmdbId, title, genres, communityRating, source, year, releaseDate, originalLanguage, director, cast, seriesId } = item;
   return { id, type, tmdbId, title, genres, communityRating, source, year, releaseDate, originalLanguage, director, cast,
+    ...(seriesId ? { seriesId } : {}),
     overview: '', posterUrl: '', backdropUrl: '', status: 'not_requested' };
 }
 export const rankingHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -40,7 +42,8 @@ export function makeRankingSnapshot(params: {
   servingRows: MediaRowSection[]; modelScoreMs: number;
 }): RankingSnapshot {
   const { signals } = params;
-  const keys = new Set(params.rows.flatMap(row => row.items.map(recommendationKey)));
+  const uniqueItems = new Map<string, MediaItem>();
+  for (const row of params.rows) for (const item of row.items) uniqueItems.set(recommendationKey(item), item);
   const snapshot: RankingSnapshot = {
     schemaVersion: 1, pipeline: REPLAY_VERSION, id: params.id, profileId: params.profileId, profileKey: params.profileKey ?? params.profileId, isKids: params.isKids,
     createdAt: params.createdAt, horizonMs: OUTCOME_WINDOW_MS, model: params.model, learnedModel: params.learnedModel,
@@ -51,7 +54,9 @@ export function makeRankingSnapshot(params: {
     metadataSupport: [...params.metadataSupport], semanticSupport: [...params.semanticSupport],
     learnedScores: [...params.learnedScores].map(([row, scores]) => [row, [...scores]]), allowedKeys: [...params.allowedKeys].sort(),
     servingHash: rankingHash(feedOrder(params.servingRows)),
-    semanticCoverage: keys.size ? [...keys].filter(key => params.semanticSupport.has(key)).length / keys.size : 0,
+    semanticCoverage: uniqueItems.size
+      ? [...uniqueItems.values()].filter(item => params.semanticSupport.has(contentKey(item)) || params.semanticSupport.has(recommendationKey(item))).length / uniqueItems.size
+      : 0,
     modelScoreMs: params.modelScoreMs,
   };
   snapshot.inputHash = rankingHash({ ...snapshot, inputHash: '' });
@@ -71,14 +76,27 @@ export function replayRanking(snapshot: RankingSnapshot, arm: EvaluationArm): Me
   const rows = selectRecommendationRows(snapshot.rows.map(row => ({ ...row, evidence: row.evidence ? new Map(row.evidence) : undefined })),
     snapshot.genres, snapshot.profileKey, { now: snapshot.createdAt, signals, support });
   const allowed = new Set(snapshot.allowedKeys);
-  const filtered = rows.map(row => ({ ...row, items: row.items.filter(item => allowed.has(recommendationKey(item))) }));
+  const filtered = rows.map(row => ({ ...row, items: row.items.filter(item => allowed.has(contentKey(item)) || allowed.has(recommendationKey(item))) }));
   if (arm !== 'learned') return filtered;
   const scores = new Map(snapshot.learnedScores.map(([id, values]) => [id, new Map(values)]));
-  return filtered.map(row => {
+  const lookupKey = (rowScores: Map<string, number>, item: MediaItem) => {
+    const ck = contentKey(item);
+    if (rowScores.has(ck)) return ck;
+    return recommendationKey(item);
+  };
+  const reranked = filtered.map(row => {
     if (!row.items.length) return row;
-    if (!scores.has(row.id) || row.items.some(item => !scores.get(row.id)!.has(recommendationKey(item)))) throw Error('Incomplete frozen learned scores');
-    return rerankLearnedRow(row, scores.get(row.id)!, recommendationKey);
+    const rowScores = scores.get(row.id);
+    if (!rowScores || row.items.some(item => !rowScores.has(lookupKey(rowScores, item)))) throw Error('Incomplete frozen learned scores');
+    return rerankLearnedRow(row, rowScores, item => lookupKey(rowScores, item), 1, {
+      ignored: signals.ignored,
+      variant: signals.variant,
+    });
   });
+  return rerankLearnedRows2D(reranked, scores, item => {
+    const ck = contentKey(item);
+    return ck || recommendationKey(item);
+  }, { isKids: snapshot.isKids });
 }
 
 /** Round-robin row/column traversal models a two-dimensional homepage; duplicates count only once. */
@@ -93,10 +111,11 @@ export function homepageOrder(rows: MediaRowSection[]): MediaItem[] {
 }
 function metrics(rows: MediaRowSection[], relevant: Set<string>) {
   const ranked = homepageOrder(rows), keys = ranked.map(recommendationKey);
-  const recall = (k: number) => relevant.size ? keys.slice(0, k).filter(key => relevant.has(key)).length / relevant.size : null;
+  const isRelevant = (item: MediaItem) => relevant.has(contentKey(item)) || relevant.has(recommendationKey(item));
+  const recall = (k: number) => relevant.size ? ranked.slice(0, k).filter(isRelevant).length / relevant.size : null;
   const relevantCount = Math.min(10, relevant.size);
   const ideal = Array.from({ length: relevantCount }, (_, i) => 1 / Math.log2(i + 2)).reduce((a, b) => a + b, 0);
-  const ndcg10 = ideal ? keys.slice(0, 10).reduce((sum, key, index) => sum + (relevant.has(key) ? 1 / Math.log2(index + 2) : 0), 0) / ideal : null;
+  const ndcg10 = ideal ? ranked.slice(0, 10).reduce((sum, item, index) => sum + (isRelevant(item) ? 1 / Math.log2(index + 2) : 0), 0) / ideal : null;
   const head = ranked.slice(0, 50), genres = new Set(head.flatMap(item => item.genres));
   const placements = rows.reduce((sum, row) => sum + row.items.length, 0);
   return { recall20: recall(20), recall50: recall(50), ndcg10, uniqueTitles: keys.length, rows: rows.length,
@@ -153,6 +172,8 @@ export function evaluateRanking(snapshots: RankingSnapshot[], outcomes: RankingO
   const labeled = records.filter(record => record.holdout > 0);
   const differences = labeled.map(row => row.arms.minilm.recall50! - row.arms.baseline.recall50!);
   const recallLift95 = interval(differences);
+  const learnedRecallLift95 = interval(labeled.map(row => row.arms.learned.recall50! - row.arms.baseline.recall50!));
+  const learnedNdcgLift95 = interval(labeled.map(row => (row.arms.learned.ndcg10 ?? 0) - (row.arms.baseline.ndcg10 ?? 0)));
   const holdoutTitles = labeled.reduce((sum, row) => sum + row.holdout, 0);
   const arms = Object.fromEntries(ARMS.map(arm => [arm, { ...summarize(records.map(row => row.arms[arm])),
     replayMs: mean(records.map(row => row.times[arm])), maxReplayMs: Math.max(0, ...records.map(row => row.times[arm])) }])) as Record<EvaluationArm, ReturnType<typeof summarize> & { replayMs: number | null; maxReplayMs: number }>;
@@ -175,7 +196,7 @@ export function evaluateRanking(snapshots: RankingSnapshot[], outcomes: RankingO
     baselineRecall: arms.baseline.recall50, semanticRecall: arms.minilm.recall50,
     opportunities: records.length, evaluated: labeled.length, pending, withoutEligibleOutcomes: skipped,
     candidateMisses: records.reduce((sum, row) => sum + row.misses, 0), servingParity: parity,
-    semanticCoverage: mean(records.map(row => row.snapshot.semanticCoverage)), recallLift95, arms, profiles,
+    semanticCoverage: mean(records.map(row => row.snapshot.semanticCoverage)), recallLift95, learnedRecallLift95, learnedNdcgLift95, arms, profiles,
     dataset: { firstSnapshotAt: records[0]?.snapshot.createdAt ?? null, lastSnapshotAt: records.at(-1)?.snapshot.createdAt ?? null,
       inputHashes: records.map(row => ({ id: row.snapshot.id, hash: row.snapshot.inputHash, learnedModel: row.snapshot.learnedModel })) },
     runtime: { totalMs: performance.now() - start, rssBeforeMb: rssBefore / 1048576, rssAfterMb: process.memoryUsage().rss / 1048576,

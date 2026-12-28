@@ -496,6 +496,36 @@ export function accumulateGradients(
   }
 }
 
+export function selectBestProjectedCluster(
+  w: WideDeepFMWeights,
+  itemEmb: ArrayLike<number> | null | undefined,
+  clusters: number[][],
+  projectedClusters: Float32Array[],
+  fallbackCentroid: number[] | null,
+): number[] | null {
+  if (!itemEmb || itemEmb.length < EMB_IN_DIM || !clusters.length || !projectedClusters.length) {
+    return fallbackCentroid;
+  }
+  const itemProj = projectEmbedding(w, itemEmb);
+  let bestIdx = -1;
+  let bestDot = -Infinity;
+  const count = Math.min(clusters.length, projectedClusters.length);
+  for (let i = 0; i < count; i++) {
+    const pc = projectedClusters[i];
+    let dot = 0;
+    for (let d = 0; d < pc.length; d++) dot += itemProj[d] * pc[d];
+    if (dot > bestDot) {
+      bestDot = dot;
+      bestIdx = i;
+    }
+  }
+  return bestIdx >= 0 ? clusters[bestIdx] : fallbackCentroid;
+}
+
+const WIDE_END = NUM_FEATURES_24 + 1;
+const FM_END = WIDE_END + NUM_FEATURES_24 * FM_RANK;
+const MLP_END = FM_END + MLP_H1 * NUM_FEATURES_24 + MLP_H1 + MLP_H2 * MLP_H1 + MLP_H2 + MLP_H2 + 1;
+
 export function applyAdamWStep(
   w: WideDeepFMWeights,
   adam: AdamState,
@@ -521,14 +551,34 @@ export function applyAdamWStep(
   const bc2 = 1 - Math.pow(beta2, adam.step);
 
   for (let i = 0; i < TOTAL_V2_PARAMS; i++) {
-    const g = grad[i] * clipScale + priorLambda * (params[i] - prior[i]);
+    // True decoupled AdamW: keep prior decay out of moment estimates m/v.
+    const g = grad[i] * clipScale;
     const m = beta1 * adam.m[i] + (1 - beta1) * g;
     const v = beta2 * adam.v[i] + (1 - beta2) * g * g;
     adam.m[i] = m;
     adam.v[i] = v;
     const mHat = m / bc1;
     const vHat = v / bc2;
-    params[i] = clamp(params[i] - lr * (mHat / (Math.sqrt(vHat) + eps)), -4.5, 4.5);
+    let lrScale = 1.0;
+    let decayScale = 1.0;
+    if (i < WIDE_END) {
+      lrScale = 1.0;
+      decayScale = 1.0;
+    } else if (i < FM_END) {
+      lrScale = 0.85;
+      decayScale = 1.0;
+    } else if (i < MLP_END) {
+      lrScale = 0.65;
+      decayScale = 1.0;
+    } else {
+      lrScale = 0.25;
+      decayScale = 1.5;
+    }
+    params[i] = clamp(
+      params[i] - (lr * lrScale) * (mHat / (Math.sqrt(vHat) + eps) + (priorLambda * decayScale) * (params[i] - prior[i])),
+      -4.5,
+      4.5,
+    );
   }
 
   return unflattenWeights(params);
@@ -560,6 +610,7 @@ export function trainStepV2(
     posEmb?: ArrayLike<number> | null;
     negEmb?: ArrayLike<number> | null;
     userCentroid?: ArrayLike<number> | null;
+    negUserCentroid?: ArrayLike<number> | null;
   }> = [],
   lr = 0.015,
   priorLambda = 0.02,
@@ -581,12 +632,13 @@ export function trainStepV2(
   // Pairwise BPR loss: -log(sigmoid(logit_pos - logit_neg))
   for (const pair of pairs) {
     const masked=drop();
+    const negUser = pair.negUserCentroid !== undefined ? pair.negUserCentroid : pair.userCentroid;
     const pos = forwardV2(w, masked?withoutProviderFeatures(pair.posFeatures):pair.posFeatures, pair.posEmb, pair.userCentroid);
-    const neg = forwardV2(w, masked?withoutProviderFeatures(pair.negFeatures):pair.negFeatures, pair.negEmb, pair.userCentroid);
+    const neg = forwardV2(w, masked?withoutProviderFeatures(pair.negFeatures):pair.negFeatures, pair.negEmb, negUser);
     const diffProb = sigmoid(pos.logit - neg.logit);
     const dDiff = (-(1 - diffProb) * pair.weight) / denom;
     accumulateGradients(w, dDiff, pos.cache, grad, pair.posEmb, pair.userCentroid);
-    accumulateGradients(w, -dDiff, neg.cache, grad, pair.negEmb, pair.userCentroid);
+    accumulateGradients(w, -dDiff, neg.cache, grad, pair.negEmb, negUser);
   }
 
   return applyAdamWStep(w, adam, grad, priorW, lr, priorLambda);

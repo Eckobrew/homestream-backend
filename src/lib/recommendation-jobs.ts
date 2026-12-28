@@ -1,24 +1,27 @@
 import { randomUUID } from 'node:crypto';
-import { stateDatabase } from '@/state/database';
+import { stateDatabase, stateTransaction } from '@/state/database';
 import type { HomeResponse } from '@/public-api';
+const initialized = new WeakSet<ReturnType<typeof stateDatabase>>();
 function database() {
   const db = stateDatabase();
+  if (initialized.has(db)) return db;
   db.exec(`CREATE TABLE IF NOT EXISTS recommendation_jobs (
     id TEXT PRIMARY KEY, profile TEXT NOT NULL, headers TEXT NOT NULL, state TEXT NOT NULL,
     lease TEXT, lease_until INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
     available INTEGER NOT NULL, result TEXT, created INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS recommendation_jobs_ready ON recommendation_jobs(state,available);`);
+    CREATE INDEX IF NOT EXISTS recommendation_jobs_ready ON recommendation_jobs(state,available);
+    CREATE INDEX IF NOT EXISTS recommendation_jobs_retention ON recommendation_jobs(state,created);`);
+  initialized.add(db);
   return db;
 }
 export function enqueueFeedBuild(profile: string, headers: Record<string,string>): string {
   const db = database(), encoded = JSON.stringify(headers), now = Date.now();
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const existing = db.prepare("SELECT id FROM recommendation_jobs WHERE profile=? AND headers=? AND state IN ('queued','running') AND created>? LIMIT 1").get(profile, encoded, now - 120000) as {id:string} | undefined;
+  return stateTransaction(db, () => {
+    const existing = db.prepare("SELECT id FROM recommendation_jobs WHERE profile=? AND headers=? AND state IN ('queued','running') AND attempts<3 LIMIT 1").get(profile, encoded) as {id:string} | undefined;
     const id = existing?.id || randomUUID();
     if (!existing) db.prepare("INSERT INTO recommendation_jobs(id,profile,headers,state,available,created) VALUES(?,?,?,'queued',?,?)").run(id,profile,encoded,now,now);
-    db.exec('COMMIT'); return id;
-  } catch(error) { db.exec('ROLLBACK'); throw error; }
+    return id;
+  });
 }
 export function readFeedBuild(id: string): HomeResponse | undefined {
   const row = database().prepare('SELECT state,result FROM recommendation_jobs WHERE id=?').get(id) as {state:string;result:string|null} | undefined;

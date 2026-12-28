@@ -4,9 +4,12 @@ import type { HomeResponse } from '@/public-api';
 interface Snapshot { scope: string; expires: number; task: Promise<HomeResponse>; value?: HomeResponse; failed?: boolean; }
 const snapshots = new Map<string, Snapshot>();
 const lifetime = 24 * 60 * 60 * 1000;
+const initialized = new WeakSet<ReturnType<typeof stateDatabase>>();
 function database() {
   const db = stateDatabase();
+  if (initialized.has(db)) return db;
   db.exec('CREATE TABLE IF NOT EXISTS home_feed_sessions (id TEXT PRIMARY KEY, scope TEXT NOT NULL, expires INTEGER NOT NULL, value TEXT NOT NULL)');
+  initialized.add(db);
   return db;
 }
 function restore(id: string): Snapshot | undefined {
@@ -34,7 +37,10 @@ export async function homeFeedPage(scope: string, size: number, build: () => Pro
       database().prepare('INSERT OR REPLACE INTO home_feed_sessions VALUES(?,?,?,?)').run(id, scope, snapshot.expires, JSON.stringify(value));
       database().prepare('DELETE FROM home_feed_sessions WHERE expires<?').run(Date.now()); }, () => { snapshot.failed = true; }).catch(() => { snapshot.failed = true; });
     snapshots.set(id, snapshot);
-    for (const [key, value] of snapshots) if (value.expires < Date.now() || snapshots.size > 32) snapshots.delete(key);
+    const now = Date.now();
+    for (const [key, value] of snapshots) {
+      if (value.expires < now || snapshots.size > 32) snapshots.delete(key);
+    }
   }
   const value = snapshot.value || await Promise.race([snapshot.task.catch(() => null), pause(cursor ? 1500 : 150)]);
   if (snapshot.failed) { snapshots.delete(id); throw new Error('The media feed is temporarily unavailable'); }

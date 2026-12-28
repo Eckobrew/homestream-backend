@@ -1,6 +1,7 @@
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
+import os from 'node:os';
 import type {InferenceSession,Tensor} from 'onnxruntime-web';
 const digest=(bytes:Uint8Array|string)=>createHash('sha256').update(bytes).digest('hex');
 export const MODEL_REVISION='751bff37182d3f1213fa05d7196b954e230abad9';
@@ -17,10 +18,29 @@ export async function loadSemanticModel(directory:string):Promise<TextEncoder> {
     if(digest(bytes)!==MODEL_HASHES[name] || manifest.files[name]!==MODEL_HASHES[name])throw Error('Semantic model integrity check failed');
     files[name]=bytes;
   }
-  const [{Tokenizer},ort]=await Promise.all([import('@huggingface/tokenizers'),import('onnxruntime-web/wasm')]);
-  ort.env.wasm.numThreads=1;ort.env.wasm.proxy=false;
+  const {Tokenizer}=await import('@huggingface/tokenizers');
   const tokenizer=new Tokenizer(JSON.parse(files['tokenizer.json'].toString()),JSON.parse(files['tokenizer_config.json'].toString()));
-  const session:InferenceSession=await ort.InferenceSession.create(files['onnx/model_quantized.onnx'],{executionProviders:['wasm'],graphOptimizationLevel:'all'});
+  const envThreads=Number(process.env.SEMANTIC_THREADS||0);
+  const availCores=typeof os.availableParallelism==='function'?os.availableParallelism():os.cpus().length||1;
+
+  // Prefer native onnxruntime-node when installed; fall back seamlessly to WASM.
+  let ort:any;
+  let session:InferenceSession;
+  try {
+    const nativeId='onnxruntime-node';
+    ort=await import(nativeId);
+    const nativeThreads=envThreads>0?envThreads:Math.min(4,Math.max(1,availCores-1));
+    session=await ort.InferenceSession.create(files['onnx/model_quantized.onnx'],{
+      executionProviders:['cpu'],
+      graphOptimizationLevel:'all',
+      intraOpNumThreads:nativeThreads,
+    });
+  } catch {
+    ort=await import('onnxruntime-web/wasm');
+    ort.env.wasm.numThreads=envThreads>0?Math.min(4,envThreads):1;
+    ort.env.wasm.proxy=false;
+    session=await ort.InferenceSession.create(files['onnx/model_quantized.onnx'],{executionProviders:['wasm'],graphOptimizationLevel:'all'});
+  }
   return {version:SEMANTIC_ENCODER_VERSION,async encode(text) {
     const encoded=tokenizer.encode(text),tokens=encoded.ids.length>256?[...encoded.ids.slice(0,255),encoded.ids.at(-1)!]:encoded.ids;
     const feeds:Record<string,Tensor>={};

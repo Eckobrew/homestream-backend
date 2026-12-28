@@ -4,7 +4,7 @@ import { resetOnlineRanker } from './recommendation-online-ranker';
 import { standaloneRecommender } from '@/recommender/engine';
 import { randomUUID } from 'node:crypto';
 import { playbackTarget, rememberPlaybackAvailability } from './playback-availability';
-import { readState, stateDatabase } from '@/state/database';
+import { readState, stateDatabase, stateTransaction } from '@/state/database';
 import type { MediaItem, UserProfile } from '@/types';
 
 export interface ViewingContext { period: 'morning' | 'afternoon' | 'evening' | 'night'; device: 'tv' | 'mobile' | 'desktop'; language: string; }
@@ -130,16 +130,17 @@ export function finishTasteSetup(profile: string) {
 }
 export function resetRecommendations(profile: string) {
   const db = learningDatabase();
-  db.exec('BEGIN');
-  try {
+  stateTransaction(db, () => {
     resetSourceLearning(profile);
     resetOnlineRanker(profile);
     standaloneRecommender.resetProfile(profile);
     for (const table of ['recommendation_feedback', 'recommendation_activity', 'recommendation_events', 'recommendation_playback_sessions', 'recommendation_attributions']) db.prepare(`DELETE FROM ${table} WHERE profile_id=?`).run(profile);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_jobs'").get()) {
+      db.prepare('DELETE FROM recommendation_jobs WHERE profile=?').run(profile);
+    }
     db.prepare(`INSERT INTO recommendation_settings(profile_id,setup_done,history_since,revision) VALUES(?,0,?,1)
       ON CONFLICT(profile_id) DO UPDATE SET setup_done=0,history_since=excluded.history_since,revision=revision+1`).run(profile, Date.now());
-    db.exec('COMMIT');
-  } catch (error) { db.exec('ROLLBACK'); throw error; }
+  });
 }
 export function historyCutoff(profile: string): number {
   return (learningDatabase().prepare('SELECT history_since FROM recommendation_settings WHERE profile_id=?').get(profile) as { history_since: number } | undefined)?.history_since || 0;

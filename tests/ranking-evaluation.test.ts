@@ -80,6 +80,8 @@ test('uncertainty uses profile-day opportunities, repeat episodes do not inflate
   assert.equal(report.holdoutTitles, 20);
   assert.equal(report.recallLift95?.samples, 5);
   assert.equal(report.recallLift95?.lower, 1);
+  assert.ok(report.learnedRecallLift95 && report.learnedRecallLift95.samples === 5);
+  assert.ok(report.learnedNdcgLift95 && report.learnedNdcgLift95.samples === 5);
   assert.equal(report.passed, true);
   const next = fixture('repeat', epoch + 5 * day);
   const repeatOutcomes = fixtures[0].outcomes.map(o => ({ ...o, at: epoch + 5 * day + 1000, startedAt: epoch + 5 * day, sessionId: `repeat-${o.sessionId}` }));

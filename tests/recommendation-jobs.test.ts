@@ -9,6 +9,8 @@ test('jobs deduplicate, survive reopen and fence stale worker completions', () =
   process.env.DATA_DIR=mkdtempSync(join(tmpdir(),'recommendation-jobs-'));
   const id=enqueueFeedBuild('nathan',{});
   assert.equal(enqueueFeedBuild('nathan',{}),id);
+  stateDatabase().prepare('UPDATE recommendation_jobs SET created=? WHERE id=?').run(Date.now()-600000,id);
+  assert.equal(enqueueFeedBuild('nathan',{}),id,'queued work is reused even when it is more than two minutes old');
   const job=claimFeedBuild()!;
   assert.equal(job.id,id); assert.equal(claimFeedBuild(),undefined);
   stateDatabase().prepare('UPDATE recommendation_jobs SET lease_until=0 WHERE id=?').run(id);

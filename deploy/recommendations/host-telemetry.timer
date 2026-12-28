@@ -1,0 +1,11 @@
+[Unit]
+Description=Run HomeStream whole-Proxmox-node telemetry every 15 seconds
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=15s
+AccuracySec=2s
+Unit=host-telemetry.service
+
+[Install]
+WantedBy=timers.target

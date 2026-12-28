@@ -1,7 +1,7 @@
 import { TmdbClient } from '@/lib/tmdb';
 import type { MediaItem } from '@/types';
 import { validLearningItem, bumpLearningRevision, recommendationSignals, contentKey } from '@/lib/recommendation-signals';
-import { stateDatabase } from '@/state/database';
+import { stateDatabase, stateTransaction } from '@/state/database';
 import { ensureNativeMediaTables, recordNativeWatchProgress } from '@/lib/native-media';
 import { saveCatalogStreamProgress, saveCompletedCatalogProgress } from '@/lib/stream-progress';
 
@@ -419,8 +419,7 @@ export async function importNetflixCatalogHistory(
   let resolvedEntries = 0;
   const unresolved: NetflixImportUnmatched[] = [];
   const db = stateDatabase();
-  if (!options.dryRun) db.exec('BEGIN IMMEDIATE');
-  try {
+  const runWrite = () => {
     if (!options.dryRun) {
       db.exec(`CREATE TABLE IF NOT EXISTS netflix_watch_history (
         profile_id TEXT NOT NULL, raw_title TEXT NOT NULL, raw_date TEXT NOT NULL,
@@ -442,17 +441,18 @@ export async function importNetflixCatalogHistory(
     }
     const result = options.dryRun ? native : importNetflixWatchHistory(profileId, csvText);
     if (stored) bumpLearningRevision(profileId);
-    if (!options.dryRun) db.exec('COMMIT');
-    const streamSync = !options.dryRun && options.syncProgress !== false
-      ? await syncNetflixStreamProgress(profileId, {
-          continueWatchingLimit: options.continueWatchingLimit,
-          continueWatchingMaxAgeDays: options.continueWatchingMaxAgeDays,
-          getTvDetails: options.getTvDetails,
-        }).catch(() => ({ moviesMarked: 0, episodesMarked: 0, continueWatchingAdded: 0, continueWatchingSeries: [] as string[] }))
-      : { moviesMarked: 0, episodesMarked: 0, continueWatchingAdded: 0, continueWatchingSeries: [] as string[] };
-    return { ...result, stored, resolvedEntries, resolvedTitles: new Set([...resolved.values()].map(item => item.id)).size, distinctTitles: seeds.size,
-      blankRows: native.totalRows - entries.length, unresolvedTitles: ambiguous, unresolved, ...streamSync };
-  } catch (error) { if (!options.dryRun) db.exec('ROLLBACK'); throw error; }
+    return result;
+  };
+  const result = options.dryRun ? runWrite() : stateTransaction(db, runWrite);
+  const streamSync = !options.dryRun && options.syncProgress !== false
+    ? await syncNetflixStreamProgress(profileId, {
+        continueWatchingLimit: options.continueWatchingLimit,
+        continueWatchingMaxAgeDays: options.continueWatchingMaxAgeDays,
+        getTvDetails: options.getTvDetails,
+      }).catch(() => ({ moviesMarked: 0, episodesMarked: 0, continueWatchingAdded: 0, continueWatchingSeries: [] as string[] }))
+    : { moviesMarked: 0, episodesMarked: 0, continueWatchingAdded: 0, continueWatchingSeries: [] as string[] };
+  return { ...result, stored, resolvedEntries, resolvedTitles: new Set([...resolved.values()].map(item => item.id)).size, distinctTitles: seeds.size,
+    blankRows: native.totalRows - entries.length, unresolvedTitles: ambiguous, unresolved, ...streamSync };
 }
 
 export interface NetflixStreamSyncOptions {
@@ -720,8 +720,7 @@ export function resolveNetflixHistory(profileId: string, resolutions: NetflixTit
     return { ...resolution, item };
   });
   const db = stateDatabase();
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  return stateTransaction(db, () => {
     db.exec(`CREATE TABLE IF NOT EXISTS netflix_title_resolutions (
       profile_id TEXT NOT NULL,raw_title TEXT NOT NULL,metadata_json TEXT NOT NULL,
       review_required INTEGER NOT NULL,reason TEXT NOT NULL,updated_at INTEGER NOT NULL,
@@ -739,7 +738,6 @@ export function resolveNetflixHistory(profileId: string, resolutions: NetflixTit
         .run(metadata, profileId, resolution.rawTitle, metadata).changes);
     }
     if (updatedEntries) bumpLearningRevision(profileId);
-    db.exec('COMMIT');
     return { updatedEntries, resolvedTitles: validated.length, reviewRequired: validated.filter(row => row.reviewRequired).length };
-  } catch (error) { db.exec('ROLLBACK'); throw error; }
+  });
 }

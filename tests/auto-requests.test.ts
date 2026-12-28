@@ -436,3 +436,55 @@ test('auto-only Radarr requests reject existing entries and strict lookups disti
     await assert.rejects(()=>client.getMovieByTmdbStrict(42),/lookup failed/);
   }finally{globalThis.fetch=original;}
 });
+
+test('reconcileAutoRequestReservations clears confirmed absences, promotes confirmed additions, and preserves ambiguous failures', async () => {
+  const db = stateDatabase();
+  const now = Date.now();
+  db.exec('DELETE FROM auto_managed_media; DELETE FROM auto_request_reservations; DELETE FROM recommendation_jobs');
+  db.prepare('INSERT INTO auto_request_reservations VALUES(?,?,?)').run('movie:88001', 10 * GIB, now - 60_000);
+  db.prepare('INSERT INTO auto_request_reservations VALUES(?,?,?)').run('movie:88002', 10 * GIB, now - 60_000);
+  db.prepare('INSERT INTO auto_request_reservations VALUES(?,?,?)').run('movie:88003', 10 * GIB, now - 60_000);
+  saveAutoRequestSettings({ enabled: false });
+  const radarr = {
+    isConfigured: () => true,
+    getMovieByTmdb: async () => null,
+    getMovieByTmdbStrict: async (tmdbId: number) => {
+      if (tmdbId === 88001) return null; // confirmed absent -> clear
+      if (tmdbId === 88002) return { id: 820, tmdbId: 88002, title: 'Confirmed Movie' }; // confirmed present -> promote
+      throw new Error('Radarr timeout'); // ambiguous -> keep reservation
+    },
+    requestMovie: async () => ({ success: false }),
+    deleteMovie: async () => false,
+  };
+  saveAutoRequestSettings({ enabled: true, tvBingeEnabled: false, moviePrefetchEnabled: false, staggerMinutes: 0 });
+  await runAutoRequestCycle({ radarr, qbit: idleQbit, getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk, nowMs: now });
+  const left = (db.prepare('SELECT media_key FROM auto_request_reservations').all() as Array<{ media_key: string }>).map(r => r.media_key);
+  assert.deepEqual(left, ['movie:88003']);
+  assert.equal(listAutoManagedMedia().find(i => i.mediaKey === 'movie:88002')?.arrId, 820);
+  assert.equal(listAutoManagedMedia().find(i => i.mediaKey === 'movie:88001'), undefined);
+});
+
+test('movie rotation does not evict existing movies when Radarr request fails', async () => {
+  const db = stateDatabase();
+  const now = Date.now();
+  db.exec('DELETE FROM auto_managed_media; DELETE FROM auto_request_reservations; DELETE FROM recommendation_jobs');
+  db.prepare(`INSERT INTO auto_managed_media VALUES('movie:91001','movie',91001,NULL,911,NULL,'Old Auto','nathan','',0,0,'available',?,?,0,0)`)
+    .run(18 * GIB, now - 10 * 86_400_000);
+  const pick = { id: 'tmdb-movie-91002', type: 'Movie', title: 'Replacement', tmdbId: 91002, communityRating: 9.0, source: 'tmdb' };
+  db.prepare("INSERT INTO recommendation_jobs VALUES('rot-fail','nathan','{}','done',NULL,0,1,?,?,?)")
+    .run(now, JSON.stringify({ sections: [{ id: 'recommended-for-you', items: [pick] }] }), now);
+  saveAutoRequestSettings({ enabled: true, tvBingeEnabled: false, moviePrefetchEnabled: true,
+    maxMoviesPerDay: 5, maxAutoManagedMovies: 1, movieStorageBudgetGb: 20, movieRotationDays: 5, staggerMinutes: 0, dryRun: false });
+  let deletions = 0;
+  const radarr = {
+    isConfigured: () => true,
+    getMovieByTmdb: async () => null,
+    getMovieByTmdbStrict: async () => null,
+    requestMovie: async () => ({ success: false, error: 'Radarr HTTP 500' }),
+    deleteMovie: async () => { deletions++; return true; },
+  };
+  const res = await runAutoRequestCycle({ radarr, qbit: idleQbit, getDiskSpace: healthyDisk, getIncompleteDiskSpace: incompleteDisk, nowMs: now });
+  assert.equal(deletions, 0);
+  assert.equal(res.evicted.length, 0);
+  assert.equal(listAutoManagedMedia().find(i => i.mediaKey === 'movie:91001')?.state, 'available');
+});

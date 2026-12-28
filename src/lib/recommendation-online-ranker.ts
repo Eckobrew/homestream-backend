@@ -1,4 +1,5 @@
-import { readState, stateDatabase, stateTransaction } from '@/state/database';
+import { readState, stateDatabase, stateWriteBatches } from '@/state/database';
+import type { SQLInputValue } from 'node:sqlite';
 import type { MediaItem, MediaRowSection } from '@/types';
 import type { RecommendationOrigin, RecommendationSignals } from './recommendation-signals';
 import { candidateKey } from './recommendation-fusion';
@@ -87,6 +88,13 @@ function database() {
     );
     CREATE INDEX IF NOT EXISTS recommendation_online_examples_pending
       ON recommendation_online_examples(trained_label, exposed_at);`);
+    const modelCols = new Set((db.prepare('PRAGMA table_info(recommendation_online_model)').all() as Array<{ name: string }>).map(c => c.name));
+    if (!modelCols.has('positive_evaluated')) {
+      db.exec('ALTER TABLE recommendation_online_model ADD COLUMN positive_evaluated INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!modelCols.has('positive_brier_sum')) {
+      db.exec('ALTER TABLE recommendation_online_model ADD COLUMN positive_brier_sum REAL NOT NULL DEFAULT 0');
+    }
     initialized.add(db);
   }
   return db;
@@ -113,6 +121,8 @@ interface ModelRow {
   ties: number;
   online_brier_sum: number;
   baseline_brier_sum: number;
+  positive_evaluated: number;
+  positive_brier_sum: number;
   updated_at: number;
 }
 
@@ -154,10 +164,15 @@ function loadModel(profileId: string, initialWeights?: Readonly<FeatureVector>):
     ties: 0,
     online_brier_sum: 0,
     baseline_brier_sum: 0,
+    positive_evaluated: 0,
+    positive_brier_sum: 0,
     updated_at: now,
   };
-  db.prepare(`INSERT OR IGNORE INTO recommendation_online_model VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-    row.profile_id, row.weights_json, 0, 0, 0, 0, 0, 0, 0, 0, 0, now
+  db.prepare(`INSERT OR IGNORE INTO recommendation_online_model
+    (profile_id, weights_json, updates, positives, negatives, shadow_evaluated, online_wins, baseline_wins, ties,
+     online_brier_sum, baseline_brier_sum, positive_evaluated, positive_brier_sum, updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    row.profile_id, row.weights_json, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, now
   );
   return { weights: { ...fallback }, row };
 }
@@ -183,13 +198,31 @@ export function extractCandidateFeatures(
   },
 ): FeatureVector {
   const genres = item.genres || [];
-  const genreAffinity = genres.length && context.maxGenreWeight > 0
-    ? clamp(genres.reduce((sum, g) => sum + Math.max(0, context.signals.genreWeights.get(g.toLowerCase()) || 0), 0) / (genres.length * context.maxGenreWeight), 0, 1)
+  let posSum = 0;
+  let posMax = 0;
+  let posHits = 0;
+  let negSum = 0;
+  for (const g of genres) {
+    const w = context.signals.genreWeights.get(g.toLowerCase()) || 0;
+    if (w > 0) {
+      posSum += w;
+      if (w > posMax) posMax = w;
+      posHits++;
+    } else if (w < 0) {
+      negSum += w;
+    }
+  }
+  const posScore = posHits > 0 && context.maxGenreWeight > 0
+    ? (0.6 * posMax + 0.4 * (posSum / Math.min(3, posHits))) / context.maxGenreWeight
     : 0;
+  const negPenalty = negSum < 0 && context.maxGenreWeight > 0
+    ? Math.min(0.8, Math.abs(negSum) / (context.maxGenreWeight * 2))
+    : 0;
+  const genreAffinity = clamp(posScore - negPenalty, 0, 1);
   const year = item.year || 0;
-  const recency = year >= context.currentYear - 2 ? 1 : year >= context.currentYear - 6 ? 0.5 : 0;
+  const recency = year > 0 ? clamp(Math.exp(-Math.max(0, context.currentYear - year) / 8), 0, 1) : 0;
   const rating = item.communityRating || 0;
-  const community = rating > 0 ? clamp((rating - 5) / 5, 0, 1) : 0;
+  const community = rating > 0 ? clamp((rating - 5) / 5, 0, 1) : 0.35;
   return {
     bias: 1,
     fusion: context.maxFusionScore > 0 ? clamp(context.fusionScore / context.maxFusionScore, 0, 1) : 0,
@@ -233,37 +266,37 @@ export function rememberOnlineCandidates(
         features_json=excluded.features_json, baseline_rank=excluded.baseline_rank, online_rank=excluded.online_rank,
         baseline_prob=excluded.baseline_prob, online_prob=excluded.online_prob, created_at=excluded.created_at`);
 
-    stateTransaction(db, () => {
-      for (const row of rows) {
-        if (!row.items.length) continue;
-        const scored = row.items.map((item, baselineIdx) => {
-          const key = candidateKey(item);
-          const features = extractCandidateFeatures(item, {
-            signals: params.signals,
-            fusionScore: params.fusionScores.get(key) || 0,
-            maxFusionScore,
-            metadataSupport: params.metadataSupport.get(key) || 0,
-            semanticSimilarity: params.semanticScores.get(key) || 0,
-            maxGenreWeight,
-            currentYear,
-          });
-          const baselineProb = predictProbability(baselinePrior, features);
-          const onlineProb = predictProbability(weights, features);
-          return { key, features, baselineRank: baselineIdx + 1, baselineProb, onlineProb };
+    const writes: SQLInputValue[][] = [];
+    for (const row of rows) {
+      if (!row.items.length) continue;
+      const scored = row.items.map((item, baselineIdx) => {
+        const key = candidateKey(item);
+        const features = extractCandidateFeatures(item, {
+          signals: params.signals,
+          fusionScore: params.fusionScores.get(key) || 0,
+          maxFusionScore,
+          metadataSupport: params.metadataSupport.get(key) || 0,
+          semanticSimilarity: params.semanticScores.get(key) || 0,
+          maxGenreWeight,
+          currentYear,
         });
+        const baselineProb = predictProbability(baselinePrior, features);
+        const onlineProb = predictProbability(weights, features);
+        return { key, features, baselineRank: baselineIdx + 1, baselineProb, onlineProb };
+      });
 
-        const byOnline = [...scored].sort((a, b) => b.onlineProb - a.onlineProb || a.baselineRank - b.baselineRank);
-        const onlineRankMap = new Map(byOnline.map((entry, idx) => [entry.key, idx + 1]));
+      const byOnline = [...scored].sort((a, b) => b.onlineProb - a.onlineProb || a.baselineRank - b.baselineRank);
+      const onlineRankMap = new Map(byOnline.map((entry, idx) => [entry.key, idx + 1]));
 
-        for (const entry of scored) {
-          upsert.run(
-            pid, row.id, entry.key, JSON.stringify(entry.features),
-            entry.baselineRank, onlineRankMap.get(entry.key) || entry.baselineRank,
-            entry.baselineProb, entry.onlineProb, now,
-          );
-        }
+      for (const entry of scored) {
+        writes.push([
+          pid, row.id, entry.key, JSON.stringify(entry.features),
+          entry.baselineRank, onlineRankMap.get(entry.key) || entry.baselineRank,
+          entry.baselineProb, entry.onlineProb, now,
+        ]);
       }
-    });
+    }
+    stateWriteBatches(db, writes, values => { upsert.run(...values); });
     observeRecommendation('online-ranker', 'shadow', performance.now() - started);
   } catch {
     observeRecommendation('online-ranker', 'failed', performance.now() - started);
@@ -296,12 +329,16 @@ function applyModelUpdate(
   let ties = row.ties;
   let onlineBrierSum = row.online_brier_sum;
   let baselineBrierSum = row.baseline_brier_sum;
+  let positiveEvaluated = row.positive_evaluated || 0;
+  let positiveBrierSum = row.positive_brier_sum || 0;
 
   if (evalInfo) {
     shadowEvaluated += 1;
     onlineBrierSum += (label - evalInfo.onlineProb) ** 2;
     baselineBrierSum += (label - evalInfo.baselineProb) ** 2;
     if (label === 1) {
+      positiveEvaluated += 1;
+      positiveBrierSum += (1 - evalInfo.onlineProb) ** 2;
       if (evalInfo.onlineRank < evalInfo.baselineRank) onlineWins += 1;
       else if (evalInfo.baselineRank < evalInfo.onlineRank) baselineWins += 1;
       else ties += 1;
@@ -311,13 +348,13 @@ function applyModelUpdate(
   db.prepare(`UPDATE recommendation_online_model SET
     weights_json=?, updates=updates+1, positives=positives+?, negatives=negatives+?,
     shadow_evaluated=?, online_wins=?, baseline_wins=?, ties=?,
-    online_brier_sum=?, baseline_brier_sum=?, updated_at=?
+    online_brier_sum=?, baseline_brier_sum=?, positive_evaluated=?, positive_brier_sum=?, updated_at=?
     WHERE profile_id=?`).run(
     JSON.stringify(weights),
     label === 1 ? 1 : 0,
     label === 0 ? 1 : 0,
     shadowEvaluated, onlineWins, baselineWins, ties,
-    onlineBrierSum, baselineBrierSum, Date.now(), targetId,
+    onlineBrierSum, baselineBrierSum, positiveEvaluated, positiveBrierSum, Date.now(), targetId,
   );
 }
 
@@ -348,11 +385,12 @@ export function recordOnlineOutcome(
   event: string,
   seconds = 0,
   snapshot?: { features_json: string; baseline_rank: number; online_rank: number; baseline_prob: number; online_prob: number },
+  observedAt = Date.now(),
 ) {
   try {
     const db = database();
     const pid = (profileId || 'default').trim() || 'default';
-    const now = Date.now();
+    const now = Number.isFinite(observedAt) && observedAt > 0 ? observedAt : Date.now();
 
     let example = db.prepare(
       'SELECT * FROM recommendation_online_examples WHERE profile_id=? AND recommendation_id=? AND content_key=?'
@@ -422,11 +460,17 @@ export function processPendingOnlineNegatives(nowMs = Date.now(), limit = 25): n
       }>;
 
     let processed = 0;
+    const modelCache = new Map<string, { positives: number; negatives: number }>();
     for (const row of pending) {
-      const { row: model } = loadModel(row.profile_id);
+      let counts = modelCache.get(row.profile_id);
+      if (!counts) {
+        const { row: model } = loadModel(row.profile_id);
+        counts = { positives: model.positives, negatives: model.negatives };
+        modelCache.set(row.profile_id, counts);
+      }
       // Keep negative updates balanced against positives (with a small floor of 8 negatives) so pure scrolling doesn't collapse weights.
-      const maxNegatives = Math.max(8, model.positives * MAX_NEG_PER_POS_RATIO);
-      if (model.negatives >= maxNegatives) {
+      const maxNegatives = Math.max(8, counts.positives * MAX_NEG_PER_POS_RATIO);
+      if (counts.negatives >= maxNegatives) {
         db.prepare('UPDATE recommendation_online_examples SET trained_label=-2, updated_at=? WHERE profile_id=? AND recommendation_id=? AND content_key=?')
           .run(nowMs, row.profile_id, row.recommendation_id, row.content_key);
         continue;
@@ -436,6 +480,7 @@ export function processPendingOnlineNegatives(nowMs = Date.now(), limit = 25): n
         baselineRank: row.baseline_rank, onlineRank: row.online_rank,
         baselineProb: row.baseline_prob, onlineProb: row.online_prob,
       });
+      counts.negatives += 1;
       db.prepare('UPDATE recommendation_online_examples SET trained_label=0, trained_weight=0.15, evaluated=1, updated_at=? WHERE profile_id=? AND recommendation_id=? AND content_key=?')
         .run(nowMs, row.profile_id, row.recommendation_id, row.content_key);
       processed++;
@@ -480,6 +525,7 @@ export function onlineRankerDiagnostics(profiles: Array<{ id: string; historyUse
         ties: m.ties,
         onlineBrier: m.shadow_evaluated > 0 ? m.online_brier_sum / m.shadow_evaluated : null,
         baselineBrier: m.shadow_evaluated > 0 ? m.baseline_brier_sum / m.shadow_evaluated : null,
+        positiveBrier: (m.positive_evaluated || 0) > 0 ? (m.positive_brier_sum || 0) / m.positive_evaluated : null,
         updatedAt: m.updated_at,
         weights: FEATURE_NAMES.map(feature => ({
           feature,
