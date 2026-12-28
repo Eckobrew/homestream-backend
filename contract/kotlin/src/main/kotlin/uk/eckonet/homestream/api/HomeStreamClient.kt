@@ -756,7 +756,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         return execute(url.build().toString(), "GET", null, null)
     }
 
-    fun `web_post_cast_bridge_load`(query: WebPostCastBridgeLoadQuery, body: WebPostCastBridgeLoadBody): ApiResponse<JsonElement> {
+    fun `web_post_cast_bridge_load`(query: WebPostCastBridgeLoadQuery, body: JsonElement): ApiResponse<JsonElement> {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("cast-bridge").addPathSegment("load")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
         return execute(url.build().toString(), "POST", json.encodeToString(body), null)

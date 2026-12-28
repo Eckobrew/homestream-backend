@@ -1978,25 +1978,15 @@ data class WebPostCastBridgeLoadQuery(
 )
 
 @Serializable
-data class WebPostCastBridgeLoadBody(
-    @SerialName("deviceId") val `deviceId`: String,
-    @SerialName("mediaUrl") val `mediaUrl`: String,
-    @SerialName("contentType") val `contentType`: String? = null,
-    @SerialName("title") val `title`: String? = null,
-    @SerialName("subtitle") val `subtitle`: String? = null,
-    @SerialName("artworkUrl") val `artworkUrl`: String? = null,
-    @SerialName("startPositionSeconds") val `startPositionSeconds`: Double? = null
-)
-
-@Serializable
 data class WebPostCastBridgeControlQuery(
     @SerialName("userId") val `userId`: String? = null
 )
 
 @Serializable
 data class WebPostCastBridgeControlBody(
-    @SerialName("deviceId") val `deviceId`: String,
+    @SerialName("deviceId") val `deviceId`: String? = null,
     @SerialName("action") val `action`: String,
+    @SerialName("value") val `value`: JsonElement? = null,
     @SerialName("positionSeconds") val `positionSeconds`: Double? = null,
     @SerialName("volume") val `volume`: Double? = null,
     @SerialName("muted") val `muted`: Boolean? = null
