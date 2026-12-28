@@ -21,6 +21,7 @@ Part of the [HomeStream](https://github.com/Eckobrew/homestream) platform.
 - [Native Media Engine & Transcoding](docs/native-engine.md)
 - [API & Contract Generation](docs/api-contract.md)
 - [Custom Cast Receiver](docs/custom-cast-receiver.md)
+- [AI Recommender & On-Demand GPU Setup](docs/ai-recommender-setup.md)
 
 ## Development
 
@@ -49,3 +50,7 @@ Trakt requests are read-only, cached for six hours, limited to four concurrent r
 The administrator metrics endpoint `/api/v1/recommendations?metrics=true` reports source exposures, starts, sustained viewing (120 measured seconds), attempts and failures. Source weights stay neutral until 30 profile exposures and then adjust conservatively within 0.8–1.2. These are overlapping, observational source credits, not a causal experiment. Candidate provenance expires after one day; outcomes are retained for 90 days and reports use 30 days. Resetting a profile clears its source learning too.
 
 Admin → Integrations also has an instance-wide **YouTube section** switch. Disabling it hides the hub in updated web/Android/iOS clients, rejects hub browsing and mutations, and pauses subscription polling and queued downloads without deleting their state. Shared thumbnail and movie/TV trailer playback endpoints remain available. Existing downloads already in progress are allowed to finish.
+
+## Optional AI Recommender & Remote GPU Ollama
+
+HomeStream optionally connects to a local or LAN Ollama GPU host for plot-specific vibes/hooks, GPU embeddings, Taste Dossiers, Critic v2, Watch Together blends, natural-language search, spoiler-safe recaps, YouTube TL;DR summaries, AI mood playlists, book mood matching, and vision-based poster selection—complete with Wake-on-Use, idle sleep unloading, after-midnight backfills, and offline deterministic fallbacks. See [docs/ai-recommender-setup.md](docs/ai-recommender-setup.md) and [deploy/recommendations/ai-recommender.env.example](deploy/recommendations/ai-recommender.env.example).

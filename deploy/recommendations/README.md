@@ -51,3 +51,30 @@ Pending requests reserve 10 GiB per movie or 20 GiB per season before Arr is cal
 Auto-request cycles have a renewable process-shared lease. Pre-existing Radarr entries are never adopted, and titles manually requested after automatic acquisition are protected from cleanup. The local test suite does not establish live thin-pool telemetry or physical device behaviour; validate those before deployment.
 
 Install `incomplete-telemetry.py` as `/usr/local/sbin/homestream-incomplete-telemetry` on the Proxmox host, adapt the accompanying systemd unit's CT IDs/pool name, and enable `incomplete-telemetry.timer`. It publishes every 20 seconds, writes a root-owned/group-readable file atomically in CT110, and sets usable pool headroom to zero at 80% metadata utilisation. The app never needs host credentials. Collector failures let the prior report expire, pausing automatic admission. Test the helper with `python3 -m unittest discover -s deploy/recommendations -p 'test_*.py'`.
+
+Whole-Proxmox-node host guard & optional local LLM critic
+---------------------------------------------------------
+
+To prevent background ML or local LLM bursts from contending with builds or other LXCs on the Proxmox host:
+
+1. Install `host-telemetry.py` as `/usr/local/sbin/homestream-host-telemetry` on the Proxmox host, adapt `host-telemetry.service`'s `--app-ct`, and enable `host-telemetry.timer`. It pushes `/run/homestream/host-telemetry.json` atomically every 15 seconds using `/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, optional ZFS ARC reclaimable memory, and `/proc/pressure/{cpu,memory}` PSI.
+2. Optionally set `HOMESTREAM_HOST_TELEMETRY_FILE=/run/homestream/host-telemetry.json` in the worker environment.
+3. Optional local LLM critic/vibe-tagger (completely inert unless configured):
+   * `RECOMMENDER_LLM_URL` (e.g. `http://127.0.0.1:11434` for Ollama)
+   * `RECOMMENDER_LLM_MODEL` (default `qwen2.5:3b`)
+   * `RECOMMENDER_LLM_PROVIDER` (`ollama` or `openai`, default `ollama`)
+   * Thresholds: `RECOMMENDER_LLM_MAX_HOST_CPU_PCT=55`, `RECOMMENDER_LLM_MAX_HOST_LOAD_PER_CORE=0.65`, `RECOMMENDER_LLM_MIN_HOST_FREE_RAM_MB=6144`, `RECOMMENDER_LLM_MAX_HOST_MEM_PCT=78`, `RECOMMENDER_LLM_MAX_HOST_SWAP_MB=512`, `RECOMMENDER_LLM_MAX_CPU_PSI=10`, `RECOMMENDER_LLM_MAX_MEM_PSI=5`.
+   * Fails **closed** whenever host telemetry is missing or stale (>60s) unless `RECOMMENDER_LLM_REQUIRE_HOST_TELEMETRY=0`. Pre-checks headroom before every title and sends `keep_alive: 0` to immediately unload Ollama if host load rises mid-batch.
+4. Optional offline MovieLens EASE^R collaborative filtering builder (zero idle RAM at runtime):
+   * `python3 scripts/build-cf-ease.py --movielens-dir /path/to/ml-32m --sqlite /path/to/homestream.sqlite --min-ratings 20 --min-rating 3.5 --lambda 500 --top-k 50 --max-items 20000`
+   * Precomputes top-K positive item-to-item neighbors into `recommender_cf_neighbors` (`source='movielens_ease'`).
+
+Remote GPU Ollama, Wake-on-LAN & After-Midnight Backfills
+---------------------------------------------------------
+
+For an optional on-demand LAN GPU setup (Windows or Linux Ollama host that wakes on real Web/Android app use, stays awake while active, unloads models and sleeps when idle, and runs 3-phase backfills only between `00:00` and `07:00` local time when idle):
+
+* Full guide: [../../docs/ai-recommender-setup.md](../../docs/ai-recommender-setup.md)
+* Environment template: [ai-recommender.env.example](ai-recommender.env.example)
+* Windows automated installer & awake guard: `windows-ollama/install-ollama-host.ps1` and `windows-ollama/ollama-awake-guard.ps1`
+
