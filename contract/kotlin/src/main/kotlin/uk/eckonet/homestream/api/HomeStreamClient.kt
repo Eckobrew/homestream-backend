@@ -109,6 +109,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("media").addPathSegment(`id`)
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
         query.`type`?.let { url.addQueryParameter("type", it.toString()) }
+        query.`recap`?.let { url.addQueryParameter("recap", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
 
@@ -422,6 +423,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("music")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
         query.`q`?.let { url.addQueryParameter("q", it.toString()) }
+        query.`mood`?.let { url.addQueryParameter("mood", it.toString()) }
         query.`offset`?.let { url.addQueryParameter("offset", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
@@ -703,6 +705,12 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         return execute(url.build().toString(), "GET", null, null)
     }
 
+    fun `web_post_youtube_summary`(query: WebPostYoutubeSummaryQuery, body: WebPostYoutubeSummaryBody): ApiResponse<WebPostYoutubeSummaryResponse> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("youtube").addPathSegment("summary")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
     fun `web_get_youtube_stream_local`(query: WebGetYoutubeStreamLocalQuery, range: String? = null): okhttp3.Response {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("youtube").addPathSegment("stream-local")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
@@ -772,6 +780,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("v1").addPathSegment("recommendations")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
         query.`metrics`?.let { url.addQueryParameter("metrics", it.toString()) }
+        query.`togetherWith`?.let { url.addQueryParameter("togetherWith", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
 
@@ -891,6 +900,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("media").addPathSegment(`id`)
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
         query.`type`?.let { url.addQueryParameter("type", it.toString()) }
+        query.`recap`?.let { url.addQueryParameter("recap", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
 
@@ -1153,6 +1163,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("music")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
         query.`q`?.let { url.addQueryParameter("q", it.toString()) }
+        query.`mood`?.let { url.addQueryParameter("mood", it.toString()) }
         query.`offset`?.let { url.addQueryParameter("offset", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
@@ -1434,6 +1445,12 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         return execute(url.build().toString(), "GET", null, null)
     }
 
+    fun `mobile_post_youtube_summary`(query: MobilePostYoutubeSummaryQuery, body: MobilePostYoutubeSummaryBody): ApiResponse<MobilePostYoutubeSummaryResponse> {
+        val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("youtube").addPathSegment("summary")
+        query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
+        return execute(url.build().toString(), "POST", json.encodeToString(body), null)
+    }
+
     fun `mobile_get_youtube_stream_local`(query: MobileGetYoutubeStreamLocalQuery, range: String? = null): okhttp3.Response {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("youtube").addPathSegment("stream-local")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
@@ -1478,6 +1495,7 @@ class HomeStreamClient(private val baseUrl: String, private val bearerToken: Str
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment("api").addPathSegment("mobile").addPathSegment("v1").addPathSegment("recommendations")
         query.`userId`?.let { url.addQueryParameter("userId", it.toString()) }
         query.`metrics`?.let { url.addQueryParameter("metrics", it.toString()) }
+        query.`togetherWith`?.let { url.addQueryParameter("togetherWith", it.toString()) }
         return execute(url.build().toString(), "GET", null, null)
     }
 

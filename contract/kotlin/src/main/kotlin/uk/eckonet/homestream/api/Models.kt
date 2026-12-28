@@ -31,6 +31,15 @@ data class MediaItem(
     @SerialName("rating") val `rating`: String? = null,
     @SerialName("matchPercentage") val `matchPercentage`: Double? = null,
     @SerialName("communityRating") val `communityRating`: Double? = null,
+    @SerialName("vibes") val `vibes`: List<String>? = null,
+    @SerialName("pacing") val `pacing`: String? = null,
+    @SerialName("mood") val `mood`: String? = null,
+    @SerialName("cognitiveLoad") val `cognitiveLoad`: String? = null,
+    @SerialName("endingType") val `endingType`: String? = null,
+    @SerialName("aiHook") val `aiHook`: String? = null,
+    @SerialName("aiReason") val `aiReason`: String? = null,
+    @SerialName("aiRecap") val `aiRecap`: MediaItemAiRecap? = null,
+    @SerialName("hasRecapAvailable") val `hasRecapAvailable`: Boolean? = null,
     @SerialName("durationMinutes") val `durationMinutes`: Double? = null,
     @SerialName("genres") val `genres`: List<String>,
     @SerialName("seasonsCount") val `seasonsCount`: Double? = null,
@@ -83,6 +92,12 @@ data class MediaItemPlaybackAvailability(
     @SerialName("checkedAt") val `checkedAt`: Double? = null,
     @SerialName("expiresAt") val `expiresAt`: Double? = null,
     @SerialName("reason") val `reason`: String? = null
+)
+
+@Serializable
+data class MediaItemAiRecap(
+    @SerialName("upToLabel") val `upToLabel`: String,
+    @SerialName("summary") val `summary`: String
 )
 
 typealias MediaType = String
@@ -308,7 +323,9 @@ data class MusicAlbum(
     @SerialName("inLibrary") val `inLibrary`: Boolean,
     @SerialName("isDownloaded") val `isDownloaded`: Boolean? = null,
     @SerialName("requested") val `requested`: Boolean,
-    @SerialName("trackCount") val `trackCount`: Double? = null
+    @SerialName("trackCount") val `trackCount`: Double? = null,
+    @SerialName("moods") val `moods`: List<String>? = null,
+    @SerialName("energy") val `energy`: String? = null
 )
 
 @Serializable
@@ -328,7 +345,8 @@ data class MusicTrack(
 data class MusicResponse(
     @SerialName("configured") val `configured`: Boolean,
     @SerialName("albums") val `albums`: List<MusicAlbum>,
-    @SerialName("total") val `total`: Double
+    @SerialName("total") val `total`: Double,
+    @SerialName("availableMoods") val `availableMoods`: List<String>? = null
 )
 
 @Serializable
@@ -353,7 +371,10 @@ data class BookItem(
     @SerialName("onShelf") val `onShelf`: Boolean,
     @SerialName("formats") val `formats`: List<String>,
     @SerialName("readable") val `readable`: Boolean,
-    @SerialName("requestStatus") val `requestStatus`: String? = null
+    @SerialName("requestStatus") val `requestStatus`: String? = null,
+    @SerialName("moods") val `moods`: List<String>? = null,
+    @SerialName("pacing") val `pacing`: String? = null,
+    @SerialName("moodMatchReason") val `moodMatchReason`: String? = null
 )
 
 @Serializable
@@ -383,7 +404,8 @@ data class BooksResponse(
     @SerialName("configured") val `configured`: Boolean,
     @SerialName("books") val `books`: List<BookItem>,
     @SerialName("total") val `total`: Double,
-    @SerialName("requests") val `requests`: List<BookRequestItem>
+    @SerialName("requests") val `requests`: List<BookRequestItem>,
+    @SerialName("moodRecommendations") val `moodRecommendations`: List<BookItem>? = null
 )
 
 @Serializable
@@ -544,7 +566,9 @@ data class YouTubeDownloadItem(
     @SerialName("filePath") val `filePath`: String? = null,
     @SerialName("errorMessage") val `errorMessage`: String? = null,
     @SerialName("createdAt") val `createdAt`: String,
-    @SerialName("completedAt") val `completedAt`: String? = null
+    @SerialName("completedAt") val `completedAt`: String? = null,
+    @SerialName("aiOneLiner") val `aiOneLiner`: String? = null,
+    @SerialName("aiSummary") val `aiSummary`: List<String>? = null
 )
 
 @Serializable
@@ -561,7 +585,9 @@ data class YouTubeArchiveItem(
     @SerialName("fileSize") val `fileSize`: Double,
     @SerialName("thumbnailUrl") val `thumbnailUrl`: String? = null,
     @SerialName("modifiedAt") val `modifiedAt`: String,
-    @SerialName("streamUrl") val `streamUrl`: String
+    @SerialName("streamUrl") val `streamUrl`: String,
+    @SerialName("aiOneLiner") val `aiOneLiner`: String? = null,
+    @SerialName("aiSummary") val `aiSummary`: List<String>? = null
 )
 
 @Serializable
@@ -721,7 +747,8 @@ data class WebGetCategoriesTypeResponse(
 @Serializable
 data class WebGetMediaIdQuery(
     @SerialName("userId") val `userId`: String? = null,
-    @SerialName("type") val `type`: String? = null
+    @SerialName("type") val `type`: String? = null,
+    @SerialName("recap") val `recap`: String? = null
 )
 
 @Serializable
@@ -982,13 +1009,22 @@ data class WebPostDownloadsManagerBody(
     @SerialName("fileIndex") val `fileIndex`: Long? = null,
     @SerialName("priority") val `priority`: Long? = null,
     @SerialName("id") val `id`: String? = null,
-    @SerialName("queueId") val `queueId`: String? = null
+    @SerialName("queueId") val `queueId`: String? = null,
+    @SerialName("source") val `source`: String? = null,
+    @SerialName("title") val `title`: String? = null,
+    @SerialName("state") val `state`: String? = null,
+    @SerialName("status") val `status`: String? = null,
+    @SerialName("error") val `error`: String? = null,
+    @SerialName("seeds") val `seeds`: Long? = null,
+    @SerialName("leechers") val `leechers`: Long? = null
 )
 
 @Serializable
 data class WebPostDownloadsManagerResponse(
     @SerialName("success") val `success`: Boolean? = null,
-    @SerialName("message") val `message`: String? = null
+    @SerialName("message") val `message`: String? = null,
+    @SerialName("explanation") val `explanation`: String? = null,
+    @SerialName("suggestion") val `suggestion`: String? = null
 )
 
 @Serializable
@@ -1337,6 +1373,7 @@ data class WebDeleteBooksProfileBookResponse(
 data class WebGetMusicQuery(
     @SerialName("userId") val `userId`: String? = null,
     @SerialName("q") val `q`: String? = null,
+    @SerialName("mood") val `mood`: String? = null,
     @SerialName("offset") val `offset`: String? = null
 )
 
@@ -1453,13 +1490,15 @@ data class WebPostMusicPlaylistsQuery(
 @Serializable
 data class WebPostMusicPlaylistsBody(
     @SerialName("name") val `name`: String,
-    @SerialName("description") val `description`: String? = null
+    @SerialName("description") val `description`: String? = null,
+    @SerialName("moodPrompt") val `moodPrompt`: String? = null
 )
 
 @Serializable
 data class WebPostMusicPlaylistsResponse(
     @SerialName("success") val `success`: Boolean? = null,
-    @SerialName("playlist") val `playlist`: JsonElement? = null
+    @SerialName("playlist") val `playlist`: JsonElement? = null,
+    @SerialName("tracksAdded") val `tracksAdded`: Long? = null
 )
 
 @Serializable
@@ -1876,6 +1915,28 @@ data class WebGetYoutubeArchiveQuery(
 )
 
 @Serializable
+data class WebPostYoutubeSummaryQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class WebPostYoutubeSummaryBody(
+    @SerialName("videoId") val `videoId`: String,
+    @SerialName("title") val `title`: String,
+    @SerialName("channelName") val `channelName`: String? = null,
+    @SerialName("description") val `description`: String? = null,
+    @SerialName("filePath") val `filePath`: String? = null
+)
+
+@Serializable
+data class WebPostYoutubeSummaryResponse(
+    @SerialName("success") val `success`: Boolean? = null,
+    @SerialName("videoId") val `videoId`: String? = null,
+    @SerialName("oneLiner") val `oneLiner`: String? = null,
+    @SerialName("bullets") val `bullets`: List<String>? = null
+)
+
+@Serializable
 data class WebGetYoutubeStreamLocalQuery(
     @SerialName("userId") val `userId`: String? = null,
     @SerialName("path") val `path`: String
@@ -1995,7 +2056,8 @@ data class WebPostCastBridgeControlBody(
 @Serializable
 data class WebGetRecommendationsQuery(
     @SerialName("userId") val `userId`: String? = null,
-    @SerialName("metrics") val `metrics`: String? = null
+    @SerialName("metrics") val `metrics`: String? = null,
+    @SerialName("togetherWith") val `togetherWith`: String? = null
 )
 
 @Serializable
@@ -2235,7 +2297,8 @@ data class MobileGetCategoriesTypeResponse(
 @Serializable
 data class MobileGetMediaIdQuery(
     @SerialName("userId") val `userId`: String? = null,
-    @SerialName("type") val `type`: String? = null
+    @SerialName("type") val `type`: String? = null,
+    @SerialName("recap") val `recap`: String? = null
 )
 
 @Serializable
@@ -2447,13 +2510,22 @@ data class MobilePostDownloadsManagerBody(
     @SerialName("fileIndex") val `fileIndex`: Long? = null,
     @SerialName("priority") val `priority`: Long? = null,
     @SerialName("id") val `id`: String? = null,
-    @SerialName("queueId") val `queueId`: String? = null
+    @SerialName("queueId") val `queueId`: String? = null,
+    @SerialName("source") val `source`: String? = null,
+    @SerialName("title") val `title`: String? = null,
+    @SerialName("state") val `state`: String? = null,
+    @SerialName("status") val `status`: String? = null,
+    @SerialName("error") val `error`: String? = null,
+    @SerialName("seeds") val `seeds`: Long? = null,
+    @SerialName("leechers") val `leechers`: Long? = null
 )
 
 @Serializable
 data class MobilePostDownloadsManagerResponse(
     @SerialName("success") val `success`: Boolean? = null,
-    @SerialName("message") val `message`: String? = null
+    @SerialName("message") val `message`: String? = null,
+    @SerialName("explanation") val `explanation`: String? = null,
+    @SerialName("suggestion") val `suggestion`: String? = null
 )
 
 @Serializable
@@ -2679,6 +2751,7 @@ data class MobileDeleteBooksProfileBookResponse(
 data class MobileGetMusicQuery(
     @SerialName("userId") val `userId`: String? = null,
     @SerialName("q") val `q`: String? = null,
+    @SerialName("mood") val `mood`: String? = null,
     @SerialName("offset") val `offset`: String? = null
 )
 
@@ -2795,13 +2868,15 @@ data class MobilePostMusicPlaylistsQuery(
 @Serializable
 data class MobilePostMusicPlaylistsBody(
     @SerialName("name") val `name`: String,
-    @SerialName("description") val `description`: String? = null
+    @SerialName("description") val `description`: String? = null,
+    @SerialName("moodPrompt") val `moodPrompt`: String? = null
 )
 
 @Serializable
 data class MobilePostMusicPlaylistsResponse(
     @SerialName("success") val `success`: Boolean? = null,
-    @SerialName("playlist") val `playlist`: JsonElement? = null
+    @SerialName("playlist") val `playlist`: JsonElement? = null,
+    @SerialName("tracksAdded") val `tracksAdded`: Long? = null
 )
 
 @Serializable
@@ -3218,6 +3293,28 @@ data class MobileGetYoutubeArchiveQuery(
 )
 
 @Serializable
+data class MobilePostYoutubeSummaryQuery(
+    @SerialName("userId") val `userId`: String? = null
+)
+
+@Serializable
+data class MobilePostYoutubeSummaryBody(
+    @SerialName("videoId") val `videoId`: String,
+    @SerialName("title") val `title`: String,
+    @SerialName("channelName") val `channelName`: String? = null,
+    @SerialName("description") val `description`: String? = null,
+    @SerialName("filePath") val `filePath`: String? = null
+)
+
+@Serializable
+data class MobilePostYoutubeSummaryResponse(
+    @SerialName("success") val `success`: Boolean? = null,
+    @SerialName("videoId") val `videoId`: String? = null,
+    @SerialName("oneLiner") val `oneLiner`: String? = null,
+    @SerialName("bullets") val `bullets`: List<String>? = null
+)
+
+@Serializable
 data class MobileGetYoutubeStreamLocalQuery(
     @SerialName("userId") val `userId`: String? = null,
     @SerialName("path") val `path`: String
@@ -3301,7 +3398,8 @@ data class MobileGetSessionsCommandsQuery(
 @Serializable
 data class MobileGetRecommendationsQuery(
     @SerialName("userId") val `userId`: String? = null,
-    @SerialName("metrics") val `metrics`: String? = null
+    @SerialName("metrics") val `metrics`: String? = null,
+    @SerialName("togetherWith") val `togetherWith`: String? = null
 )
 
 @Serializable
