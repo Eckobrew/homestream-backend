@@ -11,6 +11,7 @@ import { isRequestLocalOrTailscale } from '@/lib/network';
 import { saveStreamProgress, saveCatalogStreamProgress, isCatalogStreamId, streamResumeAction } from '@/lib/stream-progress';
 import { hideFromContinueWatching, recordNativeWatchProgress, startOverNativeItem } from '@/lib/native-media';
 import { resolveNativeFileByItemOrFileId, updateNativePlaybackSession } from '@/lib/native-transcode';
+import { notifyAppActivity } from '@/recommender/llm-wol';
 
 async function handlePOST(request: HttpRequest) {
   try {
@@ -46,14 +47,16 @@ async function handlePOST(request: HttpRequest) {
       if (positionTicks === 0) return HttpResponse.json({ success: true });
     }
 
-    const session = await readSession(request.cookies.get('homeflix_session')?.value, 'web');
-    const profileId = session && !(await isRequestLocalOrTailscale(request)).isLocalOrTailscale
-      ? session.id
-      : userId || request.cookies.get('homeflix_profile_id')?.value;
-    const effectiveProfileId = profileId || 'default';
-    const nativeProfileId = (await resolveProfileId(effectiveProfileId)) || 'default';
+    const session = authorizedProfile ? null : await readSession(request.cookies.get('homeflix_session')?.value, 'web');
+    const effectiveProfileId = authorizedProfile?.historyUserId || authorizedProfile?.id || (
+      session && !(await isRequestLocalOrTailscale(request)).isLocalOrTailscale
+        ? session.activeProfileId || session.id
+        : userId || request.cookies.get('homeflix_profile_id')?.value
+    ) || 'default';
+    const nativeProfileId = authorizedProfile?.historyUserId || authorizedProfile?.id || (await resolveProfileId(effectiveProfileId)) || 'default';
 
     if (action === 'startOver' || action === 'hideContinueWatching') {
+      notifyAppActivity();
       if (isCatalogStreamId(itemId)) {
         streamResumeAction(nativeProfileId, itemId, action);
         return HttpResponse.json({ success: true, updated: true });
@@ -68,6 +71,7 @@ async function handlePOST(request: HttpRequest) {
     if (body.playbackSessionId !== undefined) updateNativePlaybackSession(body.playbackSessionId, nativeProfileId, isStopped === true, isPaused === true);
     // Closing before playback starts must release its job without erasing a resume bookmark.
     if (isStopped === true && positionTicks === 0 && body.playbackSessionId) return HttpResponse.json({ success: true });
+    if (!isPaused && !isStopped) notifyAppActivity();
     const observation = { sessionId: body.sessionId, playableId: itemId, isPaused, isStopped, isStarted, recommendation: validRecommendationOrigin(body.recommendation) };
     const recordedAtMs = typeof recordedAt === 'number' && Number.isSafeInteger(recordedAt) && recordedAt > 0 ? recordedAt : undefined;
 
@@ -91,8 +95,8 @@ async function handlePOST(request: HttpRequest) {
           .get(nativeProfileId, nativeItemId) as {id:string;type:MediaItem['type'];title:string;tmdb_id?:number;genres_json:string;season_number?:number;episode_number?:number} | undefined;
       const learnedItem = metadata ? { id: metadata.id, type: metadata.type, title: metadata.title, tmdbId: metadata.tmdb_id,
           genres: JSON.parse(metadata.genres_json || '[]'), seasonNumber: metadata.season_number, episodeNumber: metadata.episode_number, source: 'native' } as MediaItem : null;
-      if (learnedItem) recordLearningProgress(nativeProfileId, learnedItem, positionTicks / 10000000, fileDurationTicks / 10000000, contextFromHeaders(request.headers), recordedAtMs, observation);
       if (!res.skippedStale) {
+        if (learnedItem) recordLearningProgress(nativeProfileId, learnedItem, positionTicks / 10000000, fileDurationTicks / 10000000, contextFromHeaders(request.headers), recordedAtMs, observation);
         if (learnedItem && fileDurationTicks > 0 && positionTicks >= fileDurationTicks * 0.9 && stateDatabase().prepare(
           'SELECT 1 FROM recommendation_playback_sessions WHERE profile_id=? AND playable_id=? AND completed=1 LIMIT 1'
         ).get(nativeProfileId, nativeItemId)) {

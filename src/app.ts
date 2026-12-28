@@ -8,7 +8,12 @@ import { shutdownNativeStreams } from './lib/native-transcode';
 import { withPlaybackRequestCleanup } from './lib/playback-cleanup';
 import { shutdownIntroDetection } from './lib/intro-fingerprints';
 import Fastify from 'fastify';
+import proxyaddr from 'proxy-addr';
+import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
+import { log } from './log';
+import { isLocalOrTailscaleIp } from './lib/network';
+import { readSession } from './lib/session';
 import { HttpRequest, HttpResponse } from './http';
 import { runRequest } from './request-context';
 import { resolvePeer } from './identity';
@@ -19,6 +24,7 @@ import { listNativeLibraryItems } from './lib/native-media';
 import { withParentalControls } from './lib/parental-controls';
 import { handleOpenSubsonicRequest } from './lib/opensubsonic';
 import { handleBooksTorznabRequest } from './lib/books-torznab';
+import { isAppActivityRoute, notifyAppActivity } from './recommender/llm-wol';
 import openapi from '../contract/openapi.json';
 
 type Handler = (request: HttpRequest, context: { params: Promise<Record<string, string | string[]>> }) => Promise<Response> | Response;
@@ -32,17 +38,53 @@ export function createApp() {
   const allowProxyPairing = process.env.HOMESTREAM_ALLOW_PROXY_PAIRING === 'true';
   // Validate proxy configuration before listening.
   resolvePeer('127.0.0.1', new Headers(), trustedProxies);
+  const trustProxyFn = trustedProxies.length ? proxyaddr.compile(trustedProxies) : () => false;
+  const peerFromTrustedProxy = (socketIp: string) => {
+    const clean = socketIp.replace(/^::ffff:/i, '');
+    return isIP(clean) !== 0 && trustProxyFn(clean, 0);
+  };
+  const incomingHeaders = (incoming: import('fastify').FastifyRequest) => {
+    const headers = new Headers();
+    for (const [name, value] of Object.entries(incoming.headers)) {
+      if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+    }
+    return headers;
+  };
+  const requireLocalOrAdmin = async (incoming: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) => {
+    const headers = incomingHeaders(incoming);
+    const peer = resolvePeer(incoming.raw.socket.remoteAddress || '', headers, trustedProxies, allowProxyPairing);
+    if (isLocalOrTailscaleIp(peer.clientIp)) return true;
+    const cookieHeader = headers.get('cookie') || '';
+    const sessionMatch = /(?:^|;\s*)homeflix_session=([^;]+)/.exec(cookieHeader);
+    const session = sessionMatch ? await readSession(decodeURIComponent(sessionMatch[1]), 'web') : null;
+    if (session?.admin) return true;
+    const authHeader = headers.get('authorization') || '';
+    const bearer = /^Bearer /i.test(authHeader) ? authHeader.slice(7) : '';
+    const mobileSession = bearer ? await readSession(bearer, 'mobile') : null;
+    if (mobileSession?.admin) return true;
+    reply.code(403).header('cache-control', 'no-store').send({ error: 'Administrator access required' });
+    return false;
+  };
   app.addHook('preClose', async () => { await shutdownIntroDetection(); shutdownConversions(); await shutdownNativeStreams(); });
   app.removeAllContentTypeParsers();
   app.addContentTypeParser('*', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
   app.get('/health/live', async () => ({ status: 'ok', service: 'homestream-backend' }));
-  app.get('/health/dependencies', async () => ({ dependencies: dependencyHealth() }));
-  app.get('/health/metrics', async () => ({ api: apiMetrics, upstream: upstreamMetrics(), conversions: conversionMetrics() }));
+  app.get('/health/dependencies', async (request, reply) => {
+    if (!(await requireLocalOrAdmin(request, reply))) return;
+    return { dependencies: dependencyHealth() };
+  });
+  app.get('/health/metrics', async (request, reply) => {
+    if (!(await requireLocalOrAdmin(request, reply))) return;
+    return { api: apiMetrics, upstream: upstreamMetrics(), conversions: conversionMetrics() };
+  });
   app.get('/health/ready', async (_request, reply) => {
     try { stateDatabase(); getServerConfig(); return { status: 'ready', apiVersion: 1 }; }
     catch { return reply.code(503).send({ status: 'unavailable' }); }
   });
-  app.get('/openapi.json', async () => openapi);
+  app.get('/openapi.json', async (request, reply) => {
+    if (!(await requireLocalOrAdmin(request, reply))) return;
+    return openapi;
+  });
 
   const catalogLinks = withParentalControls(async (_request: HttpRequest) => {
     const items = listNativeLibraryItems({ sort: 'recent', limit: 60 });
@@ -65,7 +107,9 @@ export function createApp() {
         incoming.raw.once('aborted', () => controller.abort());
         reply.raw.once('close', onClose);
         const host = headers.get('host') || 'localhost';
-        const forwardedProto = headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+        const forwardedProto = peerFromTrustedProxy(incoming.raw.socket.remoteAddress || '')
+          ? headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+          : undefined;
         const protocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : incoming.protocol;
         const origin = process.env.HOMESTREAM_EXTERNAL_URL || `${protocol}://${host}`;
         const url = new URL(incoming.raw.url || '/', origin);
@@ -91,6 +135,9 @@ export function createApp() {
               authorized.signal,
             );
           }));
+          if (response.status < 400 && isAppActivityRoute(incoming.method, url.pathname, url.searchParams)) {
+            notifyAppActivity();
+          }
           reply.code(response.status);
           for (const [name, value] of response.headers) if (name !== 'set-cookie') reply.header(name, value);
           const cookies = response.headers.getSetCookie();
@@ -101,7 +148,7 @@ export function createApp() {
           return reply.send(response.body ? Readable.fromWeb(response.body as import('node:stream/web').ReadableStream) : null);
         } catch (error) {
           // Do not log upstream error objects: they can include tokens or URLs.
-          console.error('API request failed', { method: incoming.method, route: legacyPath, type: error instanceof Error ? error.name : 'unknown', message: error instanceof Error ? error.message : String(error), stack: error instanceof Error ? error.stack : undefined, requestId: reply.getHeader('x-request-id') });
+          log.error('API request failed', { method: incoming.method, route: legacyPath, type: error instanceof Error ? error.name : 'unknown', message: error instanceof Error ? error.message : String(error), stack: error instanceof Error ? error.stack : undefined, requestId: reply.getHeader('x-request-id') });
           return reply.code(500).header('cache-control', 'no-store').send({ error: 'API request failed' });
         }
       },
@@ -124,10 +171,14 @@ export function createApp() {
     incoming.raw.once('aborted', () => controller.abort());
     reply.raw.once('close', onClose);
     const host = headers.get('host') || 'localhost';
-    const forwardedProto = headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+    const forwardedProto = peerFromTrustedProxy(incoming.raw.socket.remoteAddress || '')
+      ? headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+      : undefined;
     const protocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : incoming.protocol;
     const origin = process.env.HOMESTREAM_EXTERNAL_URL || `${protocol}://${host}`;
     const url = new URL(incoming.raw.url || '/', origin);
+    headers.delete('x-homestream-socket');
+    headers.delete('x-homestream-proof');
     return new HttpRequest(url, {
       method: incoming.method,
       headers,
@@ -142,8 +193,9 @@ export function createApp() {
       url: '/rest/:method',
       handler: async (incoming, reply) => {
         const req = toRawHttpRequest(incoming, reply);
+        const peer = resolvePeer(incoming.raw.socket.remoteAddress || '', req.headers, trustedProxies, allowProxyPairing);
         const methodParam = (incoming.params as { method?: string }).method || '';
-        const response = await runUpstreamContext(() => handleOpenSubsonicRequest(methodParam, req));
+        const response = await runUpstreamContext(() => runRequest(req, peer, () => handleOpenSubsonicRequest(methodParam, req)));
         reply.code(response.status);
         for (const [name, value] of response.headers) reply.header(name, value);
         if (incoming.method === 'HEAD') { await response.body?.cancel(); return reply.send(); }

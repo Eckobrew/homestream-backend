@@ -8,6 +8,7 @@ import { isKids } from '@/lib/parental-store';
 import { isRequestLocalOrTailscale } from '@/lib/network';
 import { standaloneRecommender, type ModelStage } from '@/recommender/engine';
 import { rankingReportStatus } from '@/recommender/ranking-evaluation-store';
+import { wakeRemoteLlmIfNeeded } from '@/recommender/llm-wol';
 
 const json = (data: unknown, status = 200) => HttpResponse.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 
@@ -110,6 +111,11 @@ async function handlePOST(request: HttpRequest) {
     const pid = body.profileId || profiles[0]?.historyUserId || profiles[0]?.id || 'default';
     const preview = standaloneRecommender.previewRetrieval(pid, Math.min(30, Math.max(1, Number(body.limit || 12))));
     return json({ success: true, preview });
+  }
+
+  if (action === 'wake-llm') {
+    const result = await wakeRemoteLlmIfNeeded({ force: true });
+    return json({ success: result.alreadyAwake || result.woke, ...result, status: standaloneRecommender.status() });
   }
 
   return json({ error: 'Unsupported action' }, 400);

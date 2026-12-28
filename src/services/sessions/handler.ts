@@ -1,7 +1,9 @@
 import { HttpRequest, HttpResponse } from '@/http';
 import { isRequestOnLan } from '@/lib/network';
-import { activeProfile } from '@/lib/parental-controls';
+import { withParentalControls } from '@/lib/parental-controls';
+import { requestParentalProfile } from '@/lib/parental-runtime';
 import { readSession } from '@/lib/session';
+import { notifyAppActivity } from '@/recommender/llm-wol';
 import {
   drainPendingCommands,
   getPlaybackSession,
@@ -38,11 +40,12 @@ const VALID_COMMANDS = new Set<RemoteCommandType>([
 ]);
 
 async function resolveProfileId(request: HttpRequest): Promise<string> {
+  const pinned = requestParentalProfile();
+  if (pinned?.id) return pinned.id.slice(0, 128);
   const fromQuery = request.nextUrl.searchParams.get('userId')?.trim();
   const fromCookie = request.cookies.get('homeflix_profile_id')?.value?.trim();
   const session = await readSession(request.cookies.get('homeflix_session')?.value, 'web');
-  const active = (await activeProfile(request))?.id;
-  return (active || fromQuery || fromCookie || session?.id || 'default').slice(0, 128);
+  return (session?.activeProfileId || session?.id || fromCookie || fromQuery || 'default').slice(0, 128);
 }
 
 function subpath(request: HttpRequest): string {
@@ -59,7 +62,7 @@ function subpath(request: HttpRequest): string {
   return '';
 }
 
-export async function GET(request: HttpRequest): Promise<Response> {
+async function handleGET(request: HttpRequest): Promise<Response> {
   const sub = subpath(request);
   const onLan = await isRequestOnLan(request);
 
@@ -70,6 +73,11 @@ export async function GET(request: HttpRequest): Promise<Response> {
     const deviceId = request.nextUrl.searchParams.get('deviceId')?.trim() || '';
     if (!deviceId || deviceId.length > 200) {
       return HttpResponse.json({ error: 'Valid deviceId required' }, { status: 400 });
+    }
+    const profileId = await resolveProfileId(request);
+    const existingSession = getPlaybackSession(deviceId, profileId);
+    if (existingSession && existingSession.profileId !== profileId) {
+      return HttpResponse.json({ error: 'Device belongs to another profile' }, { status: 403 });
     }
 
     const encoder = new TextEncoder();
@@ -89,7 +97,7 @@ export async function GET(request: HttpRequest): Promise<Response> {
         send(': connected\n\n');
         cleanup = subscribeRemoteCommands(deviceId, (cmd) => {
           send(`event: command\ndata: ${JSON.stringify(cmd)}\n\n`);
-        });
+        }, profileId);
 
         keepalive = setInterval(() => {
           send(': ping\n\n');
@@ -129,7 +137,7 @@ export async function GET(request: HttpRequest): Promise<Response> {
   return HttpResponse.json({ localNetwork: true, sessions, tvDevices });
 }
 
-export async function POST(request: HttpRequest): Promise<Response> {
+async function handlePOST(request: HttpRequest): Promise<Response> {
   const sub = subpath(request);
   const onLan = await isRequestOnLan(request);
 
@@ -148,7 +156,7 @@ export async function POST(request: HttpRequest): Promise<Response> {
     }
 
     const profileId = await resolveProfileId(request);
-    const target = getPlaybackSession(targetDeviceId);
+    const target = getPlaybackSession(targetDeviceId, profileId);
     if (!target || target.profileId !== profileId) {
       return HttpResponse.json({ error: 'Target TV device is not active on this profile' }, { status: 404 });
     }
@@ -160,7 +168,7 @@ export async function POST(request: HttpRequest): Promise<Response> {
       ? Math.floor(body.deltaMs)
       : undefined;
 
-    const command = sendRemoteCommand(targetDeviceId, type, { positionMs, deltaMs });
+    const command = sendRemoteCommand(targetDeviceId, type, { positionMs, deltaMs }, profileId);
     return HttpResponse.json({ ok: true, command });
   }
 
@@ -181,6 +189,10 @@ export async function POST(request: HttpRequest): Promise<Response> {
     }
 
     const profileId = await resolveProfileId(request);
+    const existingSession = getPlaybackSession(deviceId, profileId);
+    if (existingSession && existingSession.profileId !== profileId) {
+      return HttpResponse.json({ error: 'Device belongs to another profile' }, { status: 403 });
+    }
     const session = upsertPlaybackSession({
       deviceId,
       deviceName: typeof body.deviceName === 'string' && body.deviceName.trim() ? body.deviceName.trim().slice(0, 120) : 'Device',
@@ -200,9 +212,15 @@ export async function POST(request: HttpRequest): Promise<Response> {
       isStopped: Boolean(body.isStopped),
     });
 
-    const commands = Boolean(body.isStopped) ? [] : drainPendingCommands(deviceId);
+    const commands = Boolean(body.isStopped) ? [] : drainPendingCommands(deviceId, profileId);
+    if (Boolean(body.isPlaying) && !Boolean(body.isStopped) && mediaType !== 'idle') {
+      notifyAppActivity();
+    }
     return HttpResponse.json({ localNetwork: true, recorded: true, session, commands });
   }
 
   return HttpResponse.json({ error: 'Unknown sessions endpoint' }, { status: 404 });
 }
+
+export const GET = withParentalControls(handleGET);
+export const POST = withParentalControls(handlePOST);
