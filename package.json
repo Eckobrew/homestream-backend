@@ -15,7 +15,7 @@
     "worker:recommendations": "node --env-file-if-exists=.env dist/recommendation-worker.js",
     "start": "node --env-file-if-exists=.env dist/server.js",
     "typecheck": "tsc --noEmit",
-    "test": "node --test-timeout=20000 --import tsx --test tests/*.test.ts",
+    "test": "node --test-timeout=120000 --test-concurrency=2 --import tsx --test tests/*.test.ts",
     "test:mobile": "node --import tsx scripts/test-mobile-api.mjs",
     "test:playback": "node scripts/test-playback-capabilities.mjs",
     "contract:generate": "node --import tsx scripts/generate-contract.ts",

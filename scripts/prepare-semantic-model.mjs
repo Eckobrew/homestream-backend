@@ -1,4 +1,4 @@
-import {mkdir,writeFile,readFile} from 'node:fs/promises';
+import {mkdir,writeFile,readFile,rename,unlink} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {createHash} from 'node:crypto';
 const revision='751bff37182d3f1213fa05d7196b954e230abad9';
@@ -8,13 +8,24 @@ const expected={"tokenizer.json": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef7
 const files={};
 for(const name of ['tokenizer.json','tokenizer_config.json','onnx/model_quantized.onnx']) {
  const target=join(directory,name);await mkdir(resolve(target,'..'),{recursive:true});
- let body;try{body=await readFile(target);}catch{
+ let body;let cached=false;
+ try{body=await readFile(target);cached=true;}catch{}
+ if(!cached){
   const response=await fetch(`https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/${revision}/${name}`,{signal:AbortSignal.timeout(120000)});
   if(!response.ok)throw Error(`Model download failed (${response.status})`);
-  body=Buffer.from(await response.arrayBuffer());await writeFile(target,body);
+  body=Buffer.from(await response.arrayBuffer());
  }
- files[name]=createHash('sha256').update(body).digest('hex');
- if(files[name]!==expected[name])throw Error('Downloaded model integrity mismatch');
+ const digest=createHash('sha256').update(body).digest('hex');
+ if(digest!==expected[name])throw Error(`Model integrity mismatch for ${name}`);
+ if(!cached){
+  const temp=`${target}.${process.pid}.tmp`;
+  try{await writeFile(temp,body);await rename(temp,target);}
+  catch(err){await unlink(temp).catch(()=>{});throw err;}
+ }
+ files[name]=digest;
 }
-await writeFile(join(directory,'manifest.json'),JSON.stringify({model:'Xenova/all-MiniLM-L6-v2',revision,license:'Apache-2.0',dimensions:384,files},null,2));
+const manifestTarget=join(directory,'manifest.json');
+const manifestTemp=`${manifestTarget}.${process.pid}.tmp`;
+try{await writeFile(manifestTemp,JSON.stringify({model:'Xenova/all-MiniLM-L6-v2',revision,license:'Apache-2.0',dimensions:384,files},null,2));await rename(manifestTemp,manifestTarget);}
+catch(err){await unlink(manifestTemp).catch(()=>{});throw err;}
 console.log(`Pinned CPU model prepared at ${directory}`);

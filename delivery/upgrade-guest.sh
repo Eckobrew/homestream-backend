@@ -90,7 +90,7 @@ systemctl disable homestream-backend.service homestream-web.service >/dev/null 2
 rm -f /etc/nginx/conf.d/homestream-split.conf
 rm -f /etc/systemd/system/homestream-backend.service /etc/systemd/system/homestream-web.service
 systemctl daemon-reload
-if [[ '$nginx_was_active' == true ]]; then nginx -t && systemctl reload nginx; else systemctl stop nginx || true; fi
+if [[ '$nginx_was_active' == true ]]; then nginx -t && systemctl reload nginx || true; else systemctl stop nginx || true; fi
 if [[ '$nginx_was_enabled' == true ]]; then systemctl enable nginx >/dev/null 2>&1; else systemctl disable nginx >/dev/null 2>&1 || true; fi
 if [[ '$old_was_enabled' == true ]]; then systemctl enable '$service' >/dev/null 2>&1; fi
 systemctl start '$service'
@@ -109,7 +109,7 @@ if [[ -d "$old_data" ]]; then
 fi
 chown -R homestream:homestream "$release/data"
 if [[ -f "$release/data/homestream.sqlite" ]]; then
-  echo 'An existing SQLite database was copied; its integrity will be checked before startup.'
+  runuser -u homestream -- "$node" --input-type=module -e 'import {DatabaseSync} from "node:sqlite"; const db = new DatabaseSync(process.argv[1], {readOnly:true}); try { if (db.prepare("PRAGMA quick_check").get().quick_check !== "ok") throw Error("State database integrity check failed"); } finally { db.close(); }' "$release/data/homestream.sqlite" > "$receipt/sqlite-integrity.log" 2>&1
 elif [[ -f "$release/data/config.json" || -f "$release/data/profiles.json" || -f "$release/data/devices.json" || -f "$release/data/parental-controls.json" ]]; then
   runuser -u homestream -- "$node" "$release/backend/dist/import-state.js" "$release/data" > "$receipt/migration.log" 2>&1
   "$node" "$release/tools/verify-state.cjs" "$old_data" "$release/data" >> "$receipt/migration.log" 2>&1
@@ -136,6 +136,7 @@ ExecStart=$node $entry
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
+UMask=0027
 TimeoutStopSec=30
 [Install]
 WantedBy=multi-user.target

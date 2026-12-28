@@ -46,6 +46,7 @@ ExecStart=$start
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
+UMask=0027
 [Install]
 WantedBy=multi-user.target
 UNIT

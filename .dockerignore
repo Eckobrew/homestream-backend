@@ -6,3 +6,7 @@ data
 dist
 contract/dist
 *.tgz
+*.sqlite*
+._*
+playwright-report
+test-results

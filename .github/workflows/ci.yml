@@ -6,6 +6,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  smb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t homestream-music-smb:test deploy/music-smb
+
   verify:
     runs-on: ubuntu-latest
     steps:
@@ -17,8 +23,10 @@ jobs:
       - run: npm ci
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: npm run lint
+      - run: npm run typecheck
       - run: npm run build
       - run: node delivery/docker/test-upgrade.cjs
+      - run: node delivery/test-rollback.cjs
       - run: npm test
       - run: npm run test:mobile
       - run: npm run test:torrent

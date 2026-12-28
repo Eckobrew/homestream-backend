@@ -67,7 +67,7 @@ async function scenario(failAt){
   assert.equal(gateway.NetworkingConfig.EndpointsConfig[gateway.HostConfig.NetworkMode].IPAMConfig.IPv4Address,'172.29.0.2');
   const receipt=receipts+'/'+fs.readdirSync(receipts)[0];
   assert.equal(fs.statSync(receipt+'/nginx.conf').mode & 0o777,0o644,'Unprivileged nginx must read its config');
-  assert(backend.Env.includes('TMDB_API_KEY=keep-secret'));assert(backend.Env.includes('HOMESTREAM_TRUSTED_PROXIES=172.29.0.2'));
+  assert(backend.Env.includes('TMDB_API_KEY=keep-secret'));assert(backend.Env.includes('HOMESTREAM_TRUSTED_PROXIES=172.29.0.2,172.29.0.4'));
   assert(backend.HostConfig.Mounts.some(m=>m.Source==='/media'&&m.ReadOnly));assert(!backend.HostConfig.Mounts.some(m=>m.Source==='state-volume'));assert.deepEqual(gateway.HostConfig.PortBindings['8080/tcp'],original.HostConfig.PortBindings['3000/tcp']);
   assert.equal(JSON.parse(fs.readFileSync(data+'/profiles.json'))[0].id,'keep-profile');
   await context.rollback(receipts+'/'+fs.readdirSync(receipts)[0]);assert(get('original-id').State.Running);assert.equal(get('original-id').Name,'/homestream');assert(!removed.includes('original-id'));

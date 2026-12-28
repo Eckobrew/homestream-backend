@@ -92,8 +92,8 @@ async function main(){
    let conf=fs.readFileSync(receipt+'/nginx.conf','utf8').replaceAll('http://127.0.0.1:3001','http://backend:3001').replaceAll('http://127.0.0.1:3002','http://web:3002');fs.writeFileSync(receipt+'/nginx.conf',conf,{mode:0o644});fs.chmodSync(receipt+'/nginx.conf',0o644);
   }
   const nextEnv={...settings,NODE_ENV:'production',HOST:'0.0.0.0',DATA_DIR:'/app/data',PORT:layout==='monolith'?'3001':settings.PORT||'3001'};
-  if(layout==='monolith'){nextEnv.HOMESTREAM_TRUSTED_PROXIES=gatewayIp;nextEnv.HOMESTREAM_INTERNAL_URL='http://127.0.0.1:3001';delete nextEnv.HOMESTREAM_TRUST_PROXY;}
-  if(!nextEnv.HOMESTREAM_SESSION_SECRET&&!(nextEnv.HOMESTREAM_MOBILE_TOKEN||'').length)nextEnv.HOMESTREAM_SESSION_SECRET=crypto.randomBytes(32).toString('hex');
+  if(layout==='monolith'){nextEnv.HOMESTREAM_TRUSTED_PROXIES=[gatewayIp,webIp].join(',');nextEnv.HOMESTREAM_INTERNAL_URL='http://127.0.0.1:3001';delete nextEnv.HOMESTREAM_TRUST_PROXY;}
+  if((nextEnv.HOMESTREAM_SESSION_SECRET||'').length<32&&(nextEnv.HOMESTREAM_MOBILE_TOKEN||'').length<32)nextEnv.HOMESTREAM_SESSION_SECRET=crypto.randomBytes(32).toString('hex');
   const environment=Object.entries(nextEnv).map(([k,v])=>k+'='+v);
   fs.writeFileSync(receipt+'/runtime.env',environment.join('\n')+'\n',{mode:0o600});
   // Import as root into the COPY, then hand only the copied state to uid 1001.

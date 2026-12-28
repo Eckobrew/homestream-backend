@@ -3,11 +3,13 @@ on:
   push:
     tags: ['v*']
 permissions:
-  contents: write
-  packages: write
+  contents: read
 jobs:
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -15,7 +17,17 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: node delivery/test-rollback.cjs
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:mobile
+      - run: npm run test:playback
       - run: npm run contract:check
+      - run: npm run contract:test
+      - run: docker build -t homestream-music-smb:test deploy/music-smb
       - run: npm run contract:pack
       - uses: softprops/action-gh-release@v3
         with:

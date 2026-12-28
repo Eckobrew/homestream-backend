@@ -12,7 +12,10 @@ settings.HOMESTREAM_EXTERNAL_URL ||= settings.NEXT_PUBLIC_APP_URL||'';
 const quote=value=>{value=String(value);if(/[\r\n\0]/.test(value))throw Error('An environment value contains control characters; manual migration is required.');return '"'+value.replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"';};
 fs.writeFileSync(receipt+'/backend.env',Object.entries(settings).map(([key,value])=>`${key}=${quote(value)}`).join('\n')+'\n',{mode:0o600});
 const realip=plan.upstreamProxies.map(value=>`    set_real_ip_from ${value};`).join('\n');
-fs.writeFileSync(receipt+'/nginx.conf',`map "$http_forwarded|$http_x_forwarded_for|$http_x_real_ip|$http_cf_connecting_ip" $hs111_forwarded {
+const hasIpv6=fs.existsSync('/proc/net/if_inet6');
+const ipv6Listen=hasIpv6?`\n    listen [${plan.loopbackOnly?'::1':'::'}]:${plan.port};`:'';
+fs.writeFileSync(receipt+'/nginx.conf',`log_format homestream_path '$remote_addr - $remote_user [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent';
+map "$http_forwarded|$http_x_forwarded_for|$http_x_real_ip|$http_cf_connecting_ip" $hs111_forwarded {
     default 1;
     "|||" 0;
 }
@@ -22,21 +25,32 @@ ${plan.upstreamProxies.map(value=>`    ${value} 1;`).join('\n')}
 }
 map "$hs111_forwarded:$hs111_upstream_trusted" $hs111_client {
     default $remote_addr;
-    "1:0" "";
+    "1:0" "0.0.0.0";
+}
+map "$hs111_upstream_trusted:$http_x_forwarded_proto" $hs111_proto {
+    default $scheme;
+    "1:https" "https";
+    "1:http" "http";
 }
 server {
-    listen ${plan.loopbackOnly?'127.0.0.1:':''}${plan.port};
-    listen [${plan.loopbackOnly?'::1':'::'}]:${plan.port};
+    listen ${plan.loopbackOnly?'127.0.0.1:':''}${plan.port};${ipv6Listen}
     server_name _;
+    server_tokens off;
+    access_log /var/log/nginx/access.log homestream_path;
+    proxy_hide_header X-Content-Type-Options;
 ${realip}
 ${realip?'    real_ip_header X-Forwarded-For;\n    real_ip_recursive on;':''}
-    client_max_body_size 1m;
+    client_max_body_size 50m;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
     location /api/ {
         proxy_pass http://127.0.0.1:3001;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $hs111_client;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $hs111_proto;
         proxy_set_header Forwarded "";
         proxy_set_header X-Real-IP "";
         proxy_set_header CF-Connecting-IP "";
@@ -46,11 +60,36 @@ ${realip?'    real_ip_header X-Forwarded-For;\n    real_ip_recursive on;':''}
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
+    }
+    location /rest/ {
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $hs111_client;
+        proxy_set_header X-Forwarded-Proto $hs111_proto;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Real-IP "";
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header X-HomeStream-Socket "";
+        proxy_set_header X-HomeStream-Proof "";
+        proxy_set_header X-HomeStream-Local-Pairing "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
     }
     location / {
         proxy_pass http://127.0.0.1:3002;
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $hs111_client;
+        proxy_set_header X-Forwarded-Proto $hs111_proto;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Real-IP "";
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header X-HomeStream-Socket "";
+        proxy_set_header X-HomeStream-Proof "";
+        proxy_set_header X-HomeStream-Local-Pairing "";
     }
 }
 `,{mode:0o600});
