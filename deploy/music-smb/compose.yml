@@ -6,6 +6,7 @@ services:
     command: ["-listen", ":1445", "-accounts", "/config/accounts.json"]
     environment:
       GOMEMLIMIT: 48MiB
+      HOMESTREAM_SMB_ALLOW_GUEST: "${HOMESTREAM_SMB_ALLOW_GUEST:-0}"
     mem_limit: 96m
     pids_limit: 64
     read_only: true
@@ -16,5 +17,7 @@ services:
     volumes:
       - "${HOMESTREAM_MUSIC_PATH:?Set the existing music mount}:/music:ro"
       - "${HOMESTREAM_BOOKS_PATH:-/mnt/books}:/books:ro"
+      # For WAL-mode SQLite databases, point HOMESTREAM_STATE_PATH at a directory containing
+      # a consistent snapshot (or checkpointed DB) rather than granting writable access to live state.
       - "${HOMESTREAM_STATE_PATH:?Set the backend state directory}:/state:ro"
       - "${HOMESTREAM_SMB_CONFIG_PATH:?Set the SMB config directory}:/config:ro"

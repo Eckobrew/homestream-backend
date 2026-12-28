@@ -61,7 +61,7 @@ index 3a258db..7e1ebb3 100644
 +		} else {
 +			sess.signer, _ = signing.NewSigner(signing.DeriveSigningKey(result.SessionKey))
 +			sess.encryptionKey = encryption.DeriveServerEncryptionKey(result.SessionKey)
-+			sess.decryptionKey = encryption.DeriveServerEncryptionKey(result.SessionKey)
++			sess.decryptionKey = encryption.DeriveServerDecryptionKey(result.SessionKey)
 +			sess.requireEncrypt = c.srv.requireEnc
 +		}
  	}
@@ -417,3 +417,8 @@ index 722610d..4c824ba 100644
  	copy(r.FileId[:], b[24:40])
  	return nil
  }
+--- a/smb/server/e2e_test.go
++++ b/smb/server/e2e_test.go
+@@ -57 +57 @@
+-		shareByName: map[string]vfs.Share{"share": vfs.NewDiskShare("share", backend)},
++		shareByName: map[string]vfs.Share{"SHARE": vfs.NewDiskShare("share", backend)},

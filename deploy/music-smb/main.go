@@ -19,20 +19,22 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sonroyaalmerol/go-smb-server/smb/auth"
 	"github.com/sonroyaalmerol/go-smb-server/smb/ntlmssp"
 	"github.com/sonroyaalmerol/go-smb-server/smb/server"
 	"github.com/sonroyaalmerol/go-smb-server/smb/vfs"
 	_ "modernc.org/sqlite"
 )
 
-type account struct{ ProfileID, Username string }
+type account struct{ ProfileID, Username, Password string }
 type pilot struct {
-	config  string
-	db      *sql.DB
-	root    *os.Root
-	mu      sync.Mutex
-	cached  map[string]snapshot
-	loadFn  func(*pilot, context.Context, string, string) (snapshot, error)
+	config     string
+	db         *sql.DB
+	root       *os.Root
+	mu         sync.Mutex
+	cached     map[string]snapshot
+	loadFn     func(*pilot, context.Context, string, string) (snapshot, error)
+	allowGuest bool
 }
 
 type snapshot struct {
@@ -57,8 +59,8 @@ func (p *pilot) accounts() ([]account, error) {
 	}
 	users := map[string]bool{}
 	for _, a := range accounts {
-		user := strings.ToLower(cleanName(a.Username))
-		if user == "" || a.ProfileID == "" || users[user] {
+		user := strings.ToLower(a.Username)
+		if strings.TrimSpace(a.Username) == "" || cleanName(a.Username) != a.Username || a.ProfileID == "" || users[user] {
 			return nil, errors.New("invalid or duplicate SMB account")
 		}
 		users[user] = true
@@ -81,6 +83,10 @@ func cleanName(value string) string {
 }
 
 func (p *pilot) view(ctx context.Context) (snapshot, error) {
+	identity := auth.IdentityFromContext(ctx)
+	if identity == nil {
+		return snapshot{}, fs.ErrPermission
+	}
 	accounts, err := p.accounts()
 	if err != nil {
 		return snapshot{}, fs.ErrPermission
@@ -90,6 +96,9 @@ func (p *pilot) view(ctx context.Context) (snapshot, error) {
 	defer p.mu.Unlock()
 	active := map[string]bool{}
 	for _, a := range accounts {
+		if !(p.allowGuest && identity.Username == "guest") && !strings.EqualFold(a.Username, identity.Username) {
+			continue
+		}
 		key := a.ProfileID + ":" + a.Username
 		if active[key] {
 			continue
@@ -190,7 +199,6 @@ func (p *pilot) musicProfileView(ctx context.Context, id, name string) (snapshot
 	for _, entries := range result.dirs {
 		slices.SortFunc(entries, func(a, b vfs.FileInfo) int { return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) })
 	}
-	p.cached[id] = result
 	return result, nil
 }
 
@@ -207,7 +215,6 @@ func (p *pilot) booksProfileView(ctx context.Context, id, name string) (snapshot
 	folder := addDir("", cleanName(name))
 	var hasCatalog int
 	if err := p.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='books_catalog'`).Scan(&hasCatalog); err != nil || hasCatalog == 0 {
-		p.cached[id] = result
 		return result, nil
 	}
 	rows, err := p.db.QueryContext(ctx, `SELECT c.file_path, c.author, c.title, CAST(c.book_id AS TEXT)
@@ -245,7 +252,6 @@ func (p *pilot) booksProfileView(ctx context.Context, id, name string) (snapshot
 	for _, entries := range result.dirs {
 		slices.SortFunc(entries, func(a, b vfs.FileInfo) int { return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) })
 	}
-	p.cached[id] = result
 	return result, nil
 }
 
@@ -257,6 +263,10 @@ type handle struct {
 	parent   string
 	pilot    *pilot
 }
+
+// Explicitly reject delete-on-close; the server otherwise treats a backend
+// without Remover as a successful no-op, misleading read-only clients.
+func (p *pilot) Remove(context.Context, string) error { return fs.ErrPermission }
 
 func (p *pilot) Open(ctx context.Context, opts vfs.OpenOptions) (vfs.Handle, error) {
 	if opts.Disposition != vfs.DispositionOpen && opts.Disposition != vfs.DispositionOpenIf {
@@ -354,18 +364,32 @@ func main() {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	p := &pilot{config: *config, db: db, root: root, cached: map[string]snapshot{}, loadFn: (*pilot).musicProfileView}
-	if _, err = p.accounts(); err != nil {
+	p := &pilot{config: *config, db: db, root: root, cached: map[string]snapshot{}, loadFn: (*pilot).musicProfileView, allowGuest: os.Getenv("HOMESTREAM_SMB_ALLOW_GUEST") == "1"}
+	accounts, err := p.accounts()
+	if err != nil {
 		log.Fatal("Cannot load SMB accounts: ", err)
+	}
+	var authFactory = ntlmssp.NewGuestServer("HOMESTREAM")
+	if os.Getenv("HOMESTREAM_SMB_ALLOW_GUEST") == "1" {
+		log.Print("WARNING: HOMESTREAM_SMB_ALLOW_GUEST=1 enabled; allowing anonymous guest SMB access")
+	} else {
+		creds := ntlmssp.NewMemoryCredentials()
+		for _, a := range accounts {
+			if a.Password == "" {
+				log.Fatalf("SMB account %q is missing Password (set Password in accounts.json or opt in explicitly with HOMESTREAM_SMB_ALLOW_GUEST=1)", a.Username)
+			}
+			creds.Add("HOMESTREAM", a.Username, a.Password)
+		}
+		authFactory = ntlmssp.NewServer(creds, "HOMESTREAM")
 	}
 	shares := []vfs.Share{vfs.NewDiskShare("Music", p)}
 	if booksRoot, err := os.OpenRoot(*books); err == nil {
 		defer booksRoot.Close()
-		bp := &pilot{config: *config, db: db, root: booksRoot, cached: map[string]snapshot{}, loadFn: (*pilot).booksProfileView}
+		bp := &pilot{config: *config, db: db, root: booksRoot, cached: map[string]snapshot{}, loadFn: (*pilot).booksProfileView, allowGuest: p.allowGuest}
 		shares = append(shares, vfs.NewDiskShare("Books", bp))
 	}
 	srv, err := server.New(server.WithAddr(*addr), server.WithShares(shares...), server.WithMaxCredits(64),
-		server.WithAuth(ntlmssp.NewGuestServer("HOMESTREAM")))
+		server.WithAuth(authFactory))
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -1,0 +1,31 @@
+--- a/smb/auth/auth.go
++++ b/smb/auth/auth.go
+@@ -35,3 +35,15 @@
+ func (alwaysAllowAuthenticator) Accept(_ context.Context, _ []byte) (AcceptResult, error) {
+ 	return AcceptResult{Identity: &Identity{Username: "guest"}}, nil
+ }
++
++// WithIdentity carries the authenticated session identity to filesystem backends.
++func WithIdentity(ctx context.Context, identity *Identity) context.Context {
++    return context.WithValue(ctx, identityContextKey{}, identity)
++}
++
++type identityContextKey struct{}
++
++func IdentityFromContext(ctx context.Context) *Identity {
++    identity, _ := ctx.Value(identityContextKey{}).(*Identity)
++    return identity
++}
+--- a/smb/server/dispatch.go
++++ b/smb/server/dispatch.go
+@@ -30,6 +30,10 @@
+ 				return c.errBody(wire.StatusNetworkNameDeleted)
+ 			}
+ 		}
++	}
++
++	if sess != nil && sess.authenticated {
++		ctx = auth.WithIdentity(ctx, sess.identity)
+ 	}
+ 
+ 	switch hdr.Command {
