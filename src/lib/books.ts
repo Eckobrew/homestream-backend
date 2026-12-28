@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { stateDatabase } from '@/state/database';
+import { stateDatabase, stateTransaction } from '@/state/database';
 import { getServerConfig } from './config';
 import { resolveDefaultProfileId } from './music';
 import { BookshelfClient, type BookshelfBook, type BookshelfBookFile, type BookshelfCommand } from './bookshelf';
+import { getBookVibes, matchBooksToProfileWatchMood } from './ai-features';
 import type { BookItem, BookRequestItem, BookProgress } from '@/types';
 
 export const safeBookId = (id: string) => /^\d{1,12}$/.test(id);
@@ -260,16 +261,28 @@ export async function getBooks(q: string, offset: number, profileId?: string) {
   const pid = pidOf(profileId);
   const shelf = shelfOf(pid);
   const term = q.toLowerCase();
-  const all = downloadedBooks
+  const allBase = downloadedBooks
     .filter(b => shelf.has(b.id))
     .map(b => toItem(b, lib.files.get(b.id) || [], shelf))
     .filter(b => !term || `${b.title} ${b.author} ${b.series}`.toLowerCase().includes(term))
     .sort((a, b) => a.title.localeCompare(b.title));
+  const vibeMap = (() => {
+    try { return getBookVibes(allBase.map(b => Number(b.id))); }
+    catch { return new Map(); }
+  })();
+  const all = allBase.map(b => {
+    const bv = vibeMap.get(Number(b.id));
+    return bv ? { ...b, moods: bv.moods, pacing: bv.pacing } : b;
+  });
+  const moodRecommendations = !term && offset === 0
+    ? (() => { try { return matchBooksToProfileWatchMood(all, pid); } catch { return []; } })()
+    : [];
   return {
     configured: true,
     books: all.slice(offset, offset + 60),
     total: all.length,
     requests: requestRows(pid).filter(r => r.status !== 'available'),
+    ...(moodRecommendations.length ? { moodRecommendations } : {}),
   };
 }
 
@@ -412,8 +425,7 @@ export function saveProgress(
   const anchor = parseSpineAnchor(location, options?.spineIndex, options?.spinePct);
   const now = new Date().toISOString();
   const db = stateDatabase();
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  stateTransaction(db, () => {
     // Preserve any existing legacy single-row entry before overwriting book_progress
     const legacy = db.prepare('SELECT location, percent, updated_at FROM book_progress WHERE profile_id = ? AND book_id = ?').get(pid, bookId) as any;
     if (legacy) {
@@ -439,11 +451,7 @@ export function saveProgress(
       INSERT INTO book_progress (profile_id, book_id, location, percent, updated_at) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(profile_id, book_id) DO UPDATE SET location = excluded.location, percent = excluded.percent, updated_at = excluded.updated_at
     `).run(pid, bookId, location, clampedPct, now);
-    db.exec('COMMIT');
-  } catch (err) {
-    try { db.exec('ROLLBACK'); } catch {}
-    throw err;
-  }
+  });
   return { success: true };
 }
 

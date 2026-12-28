@@ -15,6 +15,11 @@ import { ensureBookTables, invalidateBooks } from '@/lib/books';
 import { ensureYouTubeTables, cancelDownload as cancelYouTubeDownload } from '@/lib/youtube';
 import { stateDatabase } from '@/state/database';
 import { invalidateRequested } from '@/lib/request-cache';
+import {
+  deterministicDownloadExplanation,
+  explainDownloadProblem,
+  getCachedDownloadExplanation,
+} from '@/lib/ai-features';
 import type { AdminTorrentItem, AdminSystemDownloadItem, AdminTorrentFile } from '@/types';
 
 async function isAdminAuthorized(request: HttpRequest): Promise<boolean> {
@@ -32,13 +37,7 @@ async function isAdminAuthorized(request: HttpRequest): Promise<boolean> {
   const localPaired = bearer ? isLocallyPairedDeviceToken(bearer) : false;
   if (!net.isLocalOrTailscale && !localPaired) return false;
 
-  const profiles = await getHomeflixProfiles().catch(() => []);
-  const activeId =
-    request.nextUrl.searchParams.get('profileId') ||
-    request.nextUrl.searchParams.get('userId') ||
-    request.cookies.get('homeflix_profile_id')?.value;
-  const active = profiles.find(p => p.id === activeId) || profile;
-  if (active && active.isAdministrator === false) return false;
+  if (profile && profile.isAdministrator === false) return false;
   return true;
 }
 
@@ -235,35 +234,58 @@ async function handleGET(request: HttpRequest) {
     ]);
 
     const torrents: AdminTorrentItem[] = rawTorrents
-      .map(t => ({
-        hash: t.hash,
-        name: t.name,
-        progress: t.progress,
-        progressPercent: Math.round((t.progress || 0) * 100),
-        downloadSpeed: t.dlspeed || 0,
-        uploadSpeed: t.upspeed || 0,
-        eta: t.eta || 0,
-        state: t.state || 'unknown',
-        size: t.total_size || 0,
-        downloaded: t.downloaded || 0,
-        uploaded: t.uploaded || 0,
-        ratio: typeof t.ratio === 'number' ? Math.round(t.ratio * 100) / 100 : 0,
-        seeds: t.num_seeds || 0,
-        leechers: t.num_leechs || 0,
-        category: t.category || '',
-        tags: t.tags || '',
-        seqDl: Boolean(t.seq_dl),
-        fLPiecePrio: Boolean(t.f_l_piece_prio),
-        addedOn: t.added_on,
-        savePath: t.save_path,
-        contentPath: t.content_path,
-      }))
+      .map(t => {
+        const state = t.state || 'unknown';
+        const seeds = t.num_seeds || 0;
+        const leechers = t.num_leechs || 0;
+        const needsHelp = ['stalleddl', 'error', 'missingfiles'].includes(state.toLowerCase()) || (state.toLowerCase() === 'metadl' && seeds === 0);
+        const problem = needsHelp ? { source: 'qbittorrent', title: t.name, state, seeds, leechers } : null;
+        const ai = problem ? (() => {
+          try { return getCachedDownloadExplanation(problem) || deterministicDownloadExplanation(problem); }
+          catch { return deterministicDownloadExplanation(problem); }
+        })() : null;
+        return {
+          hash: t.hash,
+          name: t.name,
+          progress: t.progress,
+          progressPercent: Math.round((t.progress || 0) * 100),
+          downloadSpeed: t.dlspeed || 0,
+          uploadSpeed: t.upspeed || 0,
+          eta: t.eta || 0,
+          state,
+          size: t.total_size || 0,
+          downloaded: t.downloaded || 0,
+          uploaded: t.uploaded || 0,
+          ratio: typeof t.ratio === 'number' ? Math.round(t.ratio * 100) / 100 : 0,
+          seeds,
+          leechers,
+          category: t.category || '',
+          tags: t.tags || '',
+          seqDl: Boolean(t.seq_dl),
+          fLPiecePrio: Boolean(t.f_l_piece_prio),
+          addedOn: t.added_on,
+          savePath: t.save_path,
+          contentPath: t.content_path,
+          ...(ai ? { aiExplanation: ai.explanation, aiSuggestion: ai.suggestion } : {}),
+        };
+      })
       .sort((a, b) => (b.addedOn || 0) - (a.addedOn || 0));
+
+    const enrichedSystemDownloads = systemDownloads.map(item => {
+      const st = (item.status || '').toLowerCase();
+      if (st !== 'failed' && !item.error && !st.includes('stall') && !st.includes('reject')) return item;
+      const problem = { source: item.source, title: item.title, state: item.status, error: item.error };
+      const ai = (() => {
+        try { return getCachedDownloadExplanation(problem) || deterministicDownloadExplanation(problem); }
+        catch { return deterministicDownloadExplanation(problem); }
+      })();
+      return { ...item, aiExplanation: ai.explanation, aiSuggestion: ai.suggestion };
+    });
 
     return HttpResponse.json({
       qbittorrentConfigured: qb.isConfigured(),
       torrents,
-      systemDownloads,
+      systemDownloads: enrichedSystemDownloads,
       updatedAt: new Date().toISOString(),
     });
   }
@@ -343,6 +365,20 @@ async function handlePOST(request: HttpRequest) {
     if (action === 'recheck') {
       const ok = await qb.recheckTorrents(String(body.hash || body.hashes || ''));
       return HttpResponse.json({ success: ok, message: ok ? 'Recheck started' : 'Failed to recheck torrent' }, { status: ok ? 200 : 502 });
+    }
+    if (action === 'explain') {
+      const title = String(body.title || '').trim();
+      const state = String(body.state || body.status || 'unknown').trim();
+      if (!title) return HttpResponse.json({ error: 'title is required' }, { status: 400 });
+      const res = await explainDownloadProblem({
+        source: String(body.source || 'qbittorrent'),
+        title,
+        state,
+        error: typeof body.error === 'string' ? body.error : undefined,
+        seeds: typeof body.seeds === 'number' ? body.seeds : undefined,
+        leechers: typeof body.leechers === 'number' ? body.leechers : undefined,
+      });
+      return HttpResponse.json({ success: true, message: res.explanation, ...res });
     }
     if (action === 'cancel-system') {
       const itemId = String(body.id || '');

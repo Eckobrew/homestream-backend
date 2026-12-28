@@ -14,6 +14,8 @@ import { resolveProfileId } from '@/lib/profiles';
 import { getNativeItemById } from '@/lib/native-media';
 import { personalisedArtwork } from '@/lib/recommendation-artwork';
 import { recommendationExperimentReport, learningDatabase, contextFromHeaders, finishTasteSetup, recordAttributedEvent, recordSessionEvent, validRecommendationOrigin, recommendationState, resetRecommendations, setTitleRating, validLearningItem, type LearningEvent } from '@/lib/recommendation-signals';
+import { stateTransaction, readState } from '@/state/database';
+import { computeWatchTogetherBlend } from '@/recommender/llm-ultimate';
 import { requestParentalProfile } from '@/lib/parental-runtime';
 import { catalogCertification, ratingAllowed } from '@/lib/parental-ratings';
 
@@ -42,6 +44,16 @@ async function handleGET(request: HttpRequest) {
     const admin=session?session.admin:paired?!isKids(paired)&&paired.isAdministrator!==false:(await isRequestLocalOrTailscale(request)).isLocalOrTailscale;
     if(!admin||requestParentalProfile()?.isKids)return json({error:'Administrator access required'},403);
     return json({ diagnostics:await recommendationDiagnostics(),experiments: recommendationExperimentReport(), sources: sourceReport(), providers: { tmdb: new TmdbClient().isConfigured(), trakt: new TraktSuggestions().isConfigured() }, sourceAnalysis: 'Observational attribution; sources can overlap. Weights require 30 profile exposures and adjust by at most 20%.' });
+  }
+  if (request.nextUrl.searchParams.has('togetherWith')) {
+    const otherRaw = request.nextUrl.searchParams.get('togetherWith') || '';
+    const activePid = await profile(request);
+    const allProfiles = readState<Array<{ id: string; historyUserId?: string; name?: string }>>('profiles', []);
+    const matched = allProfiles.find(p => p.id === otherRaw || p.historyUserId === otherRaw);
+    if (!matched) return json({ error: 'Unknown profile' }, 400);
+    const otherPid = matched.historyUserId || matched.id;
+    if (otherPid === activePid) return json({ error: 'Choose a different profile' }, 400);
+    return json({ success: true, ...computeWatchTogetherBlend(activePid, otherPid, { limit: 20 }) });
   }
   return json(recommendationState(await profile(request)));
 }
@@ -74,8 +86,7 @@ async function handlePOST(request: HttpRequest) {
       if (!entry || typeof entry !== 'object' || (entry.sessionId !== undefined && (typeof entry.sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(entry.sessionId))) || (entry.playableId !== undefined && (typeof entry.playableId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(entry.playableId))) || !['impression', 'click', 'detail', 'attempt', 'play', 'failure'].includes(entry.event) || !validLearningItem(entry.item)) return json({ error: 'Invalid recommendation event' }, 400);
     }
     const db = learningDatabase();
-    db.exec('BEGIN');
-    try {
+    stateTransaction(db, () => {
       for (const entry of body.events) {
         const item = resolveItem(entry.item)!;
         const origin = validRecommendationOrigin(entry.recommendation);
@@ -83,8 +94,7 @@ async function handlePOST(request: HttpRequest) {
           recordSessionEvent(id, item, entry.event, context, { sessionId: entry.sessionId, playableId: entry.playableId || item.id, recommendation: origin });
         } else recordAttributedEvent(id, item, entry.event as LearningEvent, context, origin || (typeof entry.rowId === 'string' ? { id: `legacy-${item.id}`, rowId: entry.rowId, artwork: typeof entry.artwork === 'string' ? entry.artwork : '' } : undefined));
       }
-      db.exec('COMMIT');
-    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    });
     return json({ success: true });
   }
   if (body.action === 'presentation') {

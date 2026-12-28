@@ -3,11 +3,13 @@ import path from 'path';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { stateDatabase } from '@/state/database';
+import { stateDatabase, stateTransaction } from '@/state/database';
 import { getServerConfig } from '@/lib/config';
 import { getMediaEngineSettings, MediaLibraryConfig } from '@/lib/media-settings';
 import { catalogCertification } from '@/lib/parental-ratings';
 import { MediaItem, MediaVersion, Season, Episode, SkipSegment } from '@/types';
+import { listActiveNativeStreams } from './native-transcode';
+import { parseMessyFilenameWithAi } from './ai-features';
 import { log } from '@/log';
 
 const execFileAsync = promisify(execFile);
@@ -308,7 +310,7 @@ function autoApproveHighConfidenceSkipsInDb(db: ReturnType<typeof stateDatabase>
     const remaining = items.filter((item) => item.confidence < minConfidence);
 
     let existing: SkipSegment[] = [];
-    const baseRaw = row.manual_skip_json || row.chapters_json;
+    const baseRaw = row.manual_skip_json !== null && row.manual_skip_json !== undefined ? row.manual_skip_json : row.chapters_json;
     if (baseRaw) {
       try { existing = JSON.parse(baseRaw) as SkipSegment[]; } catch {}
     }
@@ -944,11 +946,21 @@ export async function scanNativeLibraries(libraryId?: string): Promise<ScanStatu
 
             if (lib.type === 'movie') {
               const parsed = parseMovieFilename(filePath);
-              const tmdb = await fetchTmdbMetadata('movie', parsed.title, parsed.year, nfoTmdb);
+              let resolvedParsedTitle = parsed.title;
+              let resolvedParsedYear = parsed.year;
+              let tmdb = await fetchTmdbMetadata('movie', parsed.title, parsed.year, nfoTmdb);
+              if (!tmdb && !nfoTmdb) {
+                const aiParsed = await parseMessyFilenameWithAi(filePath, 'movie').catch(() => null);
+                if (aiParsed?.cleanTitle && (aiParsed.cleanTitle.toLowerCase() !== parsed.title.toLowerCase() || (aiParsed.year && aiParsed.year !== parsed.year))) {
+                  resolvedParsedTitle = aiParsed.cleanTitle;
+                  resolvedParsedYear = aiParsed.year ?? parsed.year;
+                  tmdb = await fetchTmdbMetadata('movie', aiParsed.cleanTitle, aiParsed.year ?? parsed.year);
+                }
+              }
               const tmdbId = Number(tmdb?.id || nfoTmdb || 0) || null;
-              const title = String(tmdb?.title || parsed.title);
+              const title = String(tmdb?.title || resolvedParsedTitle);
               const releaseDate = String(tmdb?.release_date || '');
-              const year = releaseDate ? Number(releaseDate.slice(0, 4)) : parsed.year || null;
+              const year = releaseDate ? Number(releaseDate.slice(0, 4)) : resolvedParsedYear || null;
 
               const itemSeed = settings.enableMultiVersionGrouping && tmdbId
                 ? `movie-tmdb-${tmdbId}`
@@ -1032,10 +1044,21 @@ export async function scanNativeLibraries(libraryId?: string): Promise<ScanStatu
               }
             } else {
               const epParsed = parseEpisodeFilename(filePath);
-              const seriesTitle = epParsed?.seriesTitle || path.basename(path.dirname(filePath));
-              const seasonNum = epParsed?.seasonNumber ?? 1;
-              const episodeNum = epParsed?.episodeNumber ?? 1;
-              const tmdb = await fetchTmdbMetadata('tv', seriesTitle, epParsed?.year, nfoTmdb);
+              let seriesTitle = epParsed?.seriesTitle || path.basename(path.dirname(filePath));
+              let seasonNum = epParsed?.seasonNumber ?? 1;
+              let episodeNum = epParsed?.episodeNumber ?? 1;
+              let seriesYear = epParsed?.year;
+              let tmdb = await fetchTmdbMetadata('tv', seriesTitle, seriesYear, nfoTmdb);
+              if ((!epParsed || !tmdb) && !nfoTmdb) {
+                const aiParsed = await parseMessyFilenameWithAi(filePath, 'tv').catch(() => null);
+                if (aiParsed?.cleanTitle) {
+                  seriesTitle = aiParsed.cleanTitle;
+                  seriesYear = aiParsed.year ?? seriesYear;
+                  seasonNum = aiParsed.seasonNumber ?? seasonNum;
+                  episodeNum = aiParsed.episodeNumber ?? episodeNum;
+                  tmdb = await fetchTmdbMetadata('tv', seriesTitle, seriesYear);
+                }
+              }
               const tmdbId = Number(tmdb?.id || nfoTmdb || 0) || null;
               const resolvedTitle = String(tmdb?.name || seriesTitle);
               const seriesSeed = tmdbId ? `tv-tmdb-${tmdbId}` : `tv-title-${resolvedTitle.toLowerCase()}`;
@@ -1354,6 +1377,35 @@ export async function identifyNativeItem(itemId: string, tmdbId: number): Promis
   return true;
 }
 
+export async function aiRematchUnmatchedNativeItems(limit = 10): Promise<{ attempted: number; matched: number }> {
+  ensureNativeMediaTables();
+  const db = stateDatabase();
+  const rows = db.prepare(`
+    SELECT i.id, i.type, MIN(f.file_path) AS file_path
+    FROM native_media_items i
+    JOIN native_media_files f ON f.item_id = i.id
+    WHERE i.unmatched = 1
+    GROUP BY i.id
+    LIMIT ?
+  `).all(Math.max(1, Math.min(50, limit))) as Array<{ id: string; type: string; file_path: string }>;
+
+  let attempted = 0;
+  let matched = 0;
+  for (const row of rows) {
+    attempted++;
+    const kind: 'movie' | 'tv' = row.type === 'Series' ? 'tv' : 'movie';
+    const aiParsed = await parseMessyFilenameWithAi(row.file_path, kind).catch(() => null);
+    if (!aiParsed?.cleanTitle) continue;
+    const tmdb = await fetchTmdbMetadata(kind, aiParsed.cleanTitle, aiParsed.year);
+    const tmdbId = Number(tmdb?.id || 0);
+    if (tmdbId > 0) {
+      const ok = await identifyNativeItem(row.id, tmdbId);
+      if (ok) matched++;
+    }
+  }
+  return { attempted, matched };
+}
+
 export function editNativeItemMetadata(
   itemId: string,
   patch: { title?: string; overview?: string; year?: number; rating?: string; posterPath?: string; backdropPath?: string }
@@ -1508,12 +1560,10 @@ export function importNativeSkipSegments(items: unknown): number {
     });
     return {fileId:item.fileId,segments};
   });
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  stateTransaction(db, () => {
     const update = db.prepare('UPDATE native_media_files SET manual_skip_json=? WHERE id=?');
     for (const row of rows) update.run(JSON.stringify(row.segments),row.fileId);
-    db.exec('COMMIT');
-  } catch (error) { db.exec('ROLLBACK'); throw error; }
+  });
   bumpNativeLibraryRevision();
   return rows.length;
 }
@@ -1571,7 +1621,7 @@ export function listNativeFilesForAdmin(limit = 300): Array<{
       resolution: r.resolution || undefined,
       versionLabel: r.version_label || undefined,
       skipSegments,
-      hasManualOverride: Boolean(r.manual_skip_json),
+      hasManualOverride: r.manual_skip_json !== null && r.manual_skip_json !== undefined,
     };
   });
 }
@@ -1579,12 +1629,27 @@ export function listNativeFilesForAdmin(limit = 300): Array<{
 export function deleteNativeItem(itemId: string): boolean {
   ensureNativeMediaTables();
   const db = stateDatabase();
-  db.prepare('DELETE FROM native_media_files WHERE item_id = ?').run(itemId);
-  db.prepare('DELETE FROM native_media_episodes WHERE series_id = ?').run(itemId);
-  db.prepare('DELETE FROM native_media_seasons WHERE series_id = ?').run(itemId);
-  const res = db.prepare('DELETE FROM native_media_items WHERE id = ?').run(itemId);
-  if (res.changes > 0) bumpNativeLibraryRevision();
-  return res.changes > 0;
+  const changes = stateTransaction(db, () => {
+    const fileIds = (db.prepare('SELECT id FROM native_media_files WHERE item_id = ?').all(itemId) as Array<{ id: string }>).map(r => r.id);
+    if (fileIds.length > 0) {
+      const existingTables = new Set(
+        (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(r => r.name)
+      );
+      for (const table of ['native_auto_skip_segments', 'native_audio_fingerprints', 'native_visual_evidence', 'native_recap_evidence', 'native_recap_black_frames']) {
+        if (!existingTables.has(table)) continue;
+        const del = db.prepare(`DELETE FROM ${table} WHERE file_id = ?`);
+        for (const fid of fileIds) del.run(fid);
+      }
+    }
+    const hasIntro = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'native_intro_analysis'").get();
+    if (hasIntro) db.prepare('DELETE FROM native_intro_analysis WHERE series_id = ?').run(itemId);
+    db.prepare('DELETE FROM native_media_files WHERE item_id = ?').run(itemId);
+    db.prepare('DELETE FROM native_media_episodes WHERE series_id = ?').run(itemId);
+    db.prepare('DELETE FROM native_media_seasons WHERE series_id = ?').run(itemId);
+    return db.prepare('DELETE FROM native_media_items WHERE id = ?').run(itemId).changes;
+  });
+  if (changes > 0) bumpNativeLibraryRevision();
+  return changes > 0;
 }
 
 export function recordNativeWatchProgress(
@@ -1599,62 +1664,62 @@ export function recordNativeWatchProgress(
 ): { updated: boolean; skippedStale?: boolean } {
   ensureNativeMediaTables();
   const db = stateDatabase();
-  const existing = db
-    .prepare('SELECT * FROM native_watch_history WHERE profile_id = ? AND item_id = ?')
-    .get(profileId, itemId) as Record<string, unknown> | undefined;
-
-  const nowMs = Date.now();
-  const validRecordedMs = recordedAtMs && Number.isFinite(recordedAtMs) && recordedAtMs > 0
-    ? Math.min(recordedAtMs, nowMs)
-    : undefined;
-
-  if (validRecordedMs !== undefined && existing) {
-    const existingMutMs = Number(existing.updated_at_ms || 0);
-    const existingPlayedMs = existing.last_played_at ? Date.parse(String(existing.last_played_at)) : 0;
-    const latestMs = Math.max(existingMutMs, Number.isFinite(existingPlayedMs) ? existingPlayedMs : 0);
-    if (latestMs > validRecordedMs) {
-      return { updated: false, skippedStale: true };
-    }
-  }
-
-  const effectiveDuration = durationTicks || Number(existing?.duration_ticks || 0);
-  const completedByProgress = effectiveDuration > 0 && positionTicks >= effectiveDuration * 0.9;
-  const isPlayed = played !== undefined
-    ? played
-    : completedByProgress
-      ? true
-      : positionTicks > 0
-        ? false
-        : Boolean(existing?.played);
   const statsEnabled = getMediaEngineSettings().enableWatchStats;
-  const watchSeconds = Number(existing?.watch_seconds || 0) + (statsEnabled ? Math.max(0, Math.round(deltaWatchSeconds)) : 0);
-  const playCount = Number(existing?.play_count || 0) + (existing ? 0 : 1);
-  const recordedIso = validRecordedMs !== undefined
-    ? new Date(validRecordedMs).toISOString()
-    : new Date(nowMs).toISOString();
-  const nextMutMs = validRecordedMs !== undefined ? validRecordedMs : nowMs;
+  return stateTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT * FROM native_watch_history WHERE profile_id = ? AND item_id = ?')
+      .get(profileId, itemId) as Record<string, unknown> | undefined;
 
-  const resolvedSeriesId = seriesId
-    || (existing?.series_id ? String(existing.series_id) : null)
-    || ((db.prepare('SELECT series_id FROM native_media_episodes WHERE id = ?').get(itemId) as { series_id?: string } | undefined)?.series_id || null);
+    const nowMs = Date.now();
+    const validRecordedMs = recordedAtMs && Number.isFinite(recordedAtMs) && recordedAtMs > 0
+      ? Math.min(recordedAtMs, nowMs)
+      : undefined;
 
-  db.prepare(`
-    INSERT OR REPLACE INTO native_watch_history
-      (profile_id, item_id, series_id, position_ticks, duration_ticks, played, watch_seconds, play_count, last_played_at, hidden_from_continue_watching, updated_at_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-  `).run(
-    profileId,
-    itemId,
-    resolvedSeriesId,
-    isPlayed ? 0 : Math.max(0, positionTicks),
-    effectiveDuration,
-    isPlayed ? 1 : 0,
-    watchSeconds,
-    playCount,
-    recordedIso,
-    nextMutMs
-  );
-  return { updated: true };
+    if (validRecordedMs !== undefined && existing) {
+      const existingMutMs = Number(existing.updated_at_ms || 0);
+      const existingPlayedMs = existing.last_played_at ? Date.parse(String(existing.last_played_at)) : 0;
+      const latestMs = Math.max(existingMutMs, Number.isFinite(existingPlayedMs) ? existingPlayedMs : 0);
+      if (latestMs > validRecordedMs) {
+        return { updated: false, skippedStale: true };
+      }
+    }
+
+    const effectiveDuration = durationTicks || Number(existing?.duration_ticks || 0);
+    const completedByProgress = effectiveDuration > 0 && positionTicks >= effectiveDuration * 0.9;
+    const isPlayed = played !== undefined
+      ? played
+      : completedByProgress
+        ? true
+        : Boolean(existing?.played);
+    const watchSeconds = Number(existing?.watch_seconds || 0) + (statsEnabled ? Math.max(0, Math.round(deltaWatchSeconds)) : 0);
+    const playCount = Number(existing?.play_count || 0) + (existing ? 0 : 1);
+    const recordedIso = validRecordedMs !== undefined
+      ? new Date(validRecordedMs).toISOString()
+      : new Date(nowMs).toISOString();
+    const nextMutMs = validRecordedMs !== undefined ? validRecordedMs : nowMs;
+
+    const resolvedSeriesId = seriesId
+      || (existing?.series_id ? String(existing.series_id) : null)
+      || ((db.prepare('SELECT series_id FROM native_media_episodes WHERE id = ?').get(itemId) as { series_id?: string } | undefined)?.series_id || null);
+
+    db.prepare(`
+      INSERT OR REPLACE INTO native_watch_history
+        (profile_id, item_id, series_id, position_ticks, duration_ticks, played, watch_seconds, play_count, last_played_at, hidden_from_continue_watching, updated_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(
+      profileId,
+      itemId,
+      resolvedSeriesId,
+      isPlayed ? 0 : Math.max(0, positionTicks),
+      effectiveDuration,
+      isPlayed ? 1 : 0,
+      watchSeconds,
+      playCount,
+      recordedIso,
+      nextMutMs
+    );
+    return { updated: true };
+  });
 }
 
 export function getNativeWatchStats(profileId?: string): {
@@ -2237,12 +2302,20 @@ export function pruneMediaCaches(): { removedFiles: number; freedBytes: number }
   let removedFiles = 0;
   let freedBytes = 0;
 
-  // Prune stale transcode dirs (> 6 hours old)
+  // Prune stale transcode dirs (> 6 hours old), preserving active sessions and offline exports.
   const cutoffMs = Date.now() - 6 * 3600_000;
+  const activeDirs = listActiveNativeStreams().map((s) => path.resolve(s.dir));
+  const resolvedTranscodeDir = path.resolve(transcodeDir);
   for (const dir of [transcodeDir, subDir]) {
     if (!fs.existsSync(dir)) continue;
+    const isTranscodeRoot = path.resolve(dir) === resolvedTranscodeDir;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (isTranscodeRoot && entry.name === 'offline') continue;
       const full = path.join(dir, entry.name);
+      const resolvedFull = path.resolve(full);
+      if (isTranscodeRoot && activeDirs.some((active) => active === resolvedFull || active.startsWith(resolvedFull + path.sep))) {
+        continue;
+      }
       try {
         const stat = fs.statSync(full);
         if (stat.mtimeMs < cutoffMs) {

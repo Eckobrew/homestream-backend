@@ -1,10 +1,12 @@
 import { getServerConfig } from './config';
 import { stateDatabase, stateTransaction } from '@/state/database';
+import { getCachedYouTubeSummaries } from './ai-features';
 import { log } from '@/log';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import type {
   YouTubeSearchResult,
   YouTubeSubscription,
@@ -19,12 +21,12 @@ export type {
   YouTubeArchiveItem,
 };
 
-let tablesInitialized = false;
+const initializedYouTubeDbs = new WeakSet<ReturnType<typeof stateDatabase>>();
 
 export function ensureYouTubeTables(): void {
-  if (tablesInitialized) return;
   try {
     const db = stateDatabase();
+    if (initializedYouTubeDbs.has(db)) return;
     db.exec(`
       CREATE TABLE IF NOT EXISTS youtube_subscriptions (
         profile_id TEXT NOT NULL DEFAULT 'default',
@@ -169,7 +171,10 @@ export function ensureYouTubeTables(): void {
       CREATE INDEX IF NOT EXISTS idx_youtube_subs_profile ON youtube_subscriptions(profile_id);
       CREATE INDEX IF NOT EXISTS idx_youtube_downloads_profile ON youtube_downloads(profile_id);
     `);
-    tablesInitialized = true;
+    if (!activeDownloadProc) {
+      db.prepare("UPDATE youtube_downloads SET status = 'queued' WHERE status = 'downloading'").run();
+    }
+    initializedYouTubeDbs.add(db);
   } catch (err) {
     log.error('Failed to init YouTube tables:', err);
   }
@@ -232,6 +237,17 @@ export function formatDuration(seconds: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
+const ALLOWED_YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be']);
+
+function isAllowedYouTubeUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password && ALLOWED_YOUTUBE_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 async function searchYouTubeViaYtDlp(query: string, maxResults = 25, cookieFile?: string): Promise<YouTubeSearchResult[]> {
   return new Promise((resolve) => {
     const args = [
@@ -243,9 +259,13 @@ async function searchYouTubeViaYtDlp(query: string, maxResults = 25, cookieFile?
       args.push('--cookies', cookieFile);
     }
     if (query.startsWith('http://') || query.startsWith('https://')) {
-      args.push('--yes-playlist', '--playlist-end', String(maxResults + 10), query);
+      if (!isAllowedYouTubeUrl(query)) {
+        resolve([]);
+        return;
+      }
+      args.push('--yes-playlist', '--playlist-end', String(maxResults + 10), '--', query);
     } else {
-      args.push(`ytsearch${maxResults}:${query}`);
+      args.push('--', `ytsearch${maxResults}:${query}`);
     }
 
     const child = spawn('yt-dlp', args, { timeout: 25000 });
@@ -494,7 +514,23 @@ export async function getVideoDetails(videoId: string): Promise<YouTubeSearchRes
 }
 
 const STREAM_URL_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_STREAM_URL_CACHE_ENTRIES = 500;
 const streamUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+function cacheStreamUrl(key: string, url: string): void {
+  const now = Date.now();
+  if (streamUrlCache.size >= MAX_STREAM_URL_CACHE_ENTRIES) {
+    for (const [k, v] of streamUrlCache) {
+      if (v.expiresAt <= now) streamUrlCache.delete(k);
+    }
+    while (streamUrlCache.size >= MAX_STREAM_URL_CACHE_ENTRIES) {
+      const oldest = streamUrlCache.keys().next().value;
+      if (oldest === undefined) break;
+      streamUrlCache.delete(oldest);
+    }
+  }
+  streamUrlCache.set(key, { url, expiresAt: now + STREAM_URL_CACHE_TTL_MS });
+}
 
 /**
  * Resolves and caches a direct playable stream URL using yt-dlp
@@ -536,7 +572,7 @@ export async function resolveStreamUrl(videoId: string, cookieFile?: string): Pr
     child.on('close', (code) => {
       if (code === 0 && output.trim()) {
         const streamUrl = output.trim().split('\n')[0];
-        streamUrlCache.set(cacheKey, { url: streamUrl, expiresAt: Date.now() + STREAM_URL_CACHE_TTL_MS });
+        cacheStreamUrl(cacheKey, streamUrl);
         resolve(streamUrl);
       } else {
         resolve(null);
@@ -565,7 +601,9 @@ export async function resolveChannel(input: string): Promise<{
       ? input.trim()
       : `https://www.youtube.com/${handle}/videos`;
 
-  const ytdlpData = await runYtDlpJson(['--flat-playlist', '--playlist-items', '1', ytdlpTarget], 15000);
+  if (!isAllowedYouTubeUrl(ytdlpTarget)) return null;
+
+  const ytdlpData = await runYtDlpJson(['--flat-playlist', '--playlist-items', '1', '--', ytdlpTarget], 15000);
   if (ytdlpData) {
     const firstEntry = Array.isArray(ytdlpData.entries) ? ytdlpData.entries[0] : undefined;
     const channelId = String(ytdlpData.channel_id || firstEntry?.channel_id || ytdlpData.id || '');
@@ -1037,23 +1075,31 @@ export function getDownloadQueue(profileId = 'default'): YouTubeDownloadItem[] {
     const rows = db
       .prepare('SELECT * FROM youtube_downloads WHERE profile_id = ? ORDER BY created_at DESC LIMIT 50')
       .all(profileId || 'default') as any[];
-    return rows.map((r) => ({
-      videoId: r.video_id,
-      channelId: r.channel_id,
-      channelTitle: r.channel_title,
-      title: r.title,
-      durationSeconds: r.duration_seconds,
-      thumbnailUrl: r.thumbnail_url,
-      uploadDate: r.upload_date,
-      status: r.status,
-      progressPercent: r.progress_percent,
-      speedBytes: r.speed_bytes,
-      etaSeconds: r.eta_seconds,
-      filePath: r.file_path,
-      errorMessage: r.error_message,
-      createdAt: r.created_at,
-      completedAt: r.completed_at,
-    }));
+    const summaries = (() => {
+      try { return getCachedYouTubeSummaries(rows.map(r => String(r.video_id))); }
+      catch { return new Map(); }
+    })();
+    return rows.map((r) => {
+      const s = summaries.get(String(r.video_id));
+      return {
+        videoId: r.video_id,
+        channelId: r.channel_id,
+        channelTitle: r.channel_title,
+        title: r.title,
+        durationSeconds: r.duration_seconds,
+        thumbnailUrl: r.thumbnail_url,
+        uploadDate: r.upload_date,
+        status: r.status,
+        progressPercent: r.progress_percent,
+        speedBytes: r.speed_bytes,
+        etaSeconds: r.eta_seconds,
+        filePath: r.file_path,
+        errorMessage: r.error_message,
+        createdAt: r.created_at,
+        completedAt: r.completed_at,
+        ...(s ? { aiOneLiner: s.oneLiner, aiSummary: s.bullets } : {}),
+      };
+    });
   } catch (err) {
     log.error('Failed reading download queue:', err);
     return [];
@@ -1158,8 +1204,21 @@ export function processNextDownload(): void {
   );
 
   const baseStorage = getYouTubeStoragePath();
-  const channelDirName = (next.channel_title || 'YouTube').replace(/[\\/:*?"<>|]/g, '').trim() || 'General';
-  const targetDir = path.join(baseStorage, channelDirName);
+  const rawChannelDir = String(next.channel_title || 'YouTube').replace(/[\\/:*?"<>|]/g, '').trim();
+  const channelDirName = !rawChannelDir || rawChannelDir === '.' || rawChannelDir === '..' ? 'General' : rawChannelDir;
+  const resolvedBase = path.resolve(baseStorage);
+  const targetDir = path.resolve(resolvedBase, channelDirName);
+  if (!targetDir.startsWith(resolvedBase + path.sep)) {
+    log.error(`[youtube] Refusing unsafe channel directory for ${next.video_id}`);
+    db.prepare("UPDATE youtube_downloads SET status = 'failed', error_message = ? WHERE profile_id = ? AND video_id = ?").run(
+      'Invalid channel directory name',
+      nextProfileId,
+      next.video_id
+    );
+    activeDownloadProc = null;
+    currentDownloadingKey = null;
+    return;
+  }
 
   try {
     fs.mkdirSync(targetDir, { recursive: true });
@@ -1185,9 +1244,48 @@ export function processNextDownload(): void {
     `https://www.youtube.com/watch?v=${next.video_id}`,
   ];
 
-  activeDownloadProc = spawn('yt-dlp', args);
+  const proc = spawn('yt-dlp', args);
+  activeDownloadProc = proc;
+  let settled = false;
+  const finishDownload = (code: number | null, errMessage?: string) => {
+    if (settled) return;
+    settled = true;
+    activeDownloadProc = null;
+    currentDownloadingKey = null;
 
-  activeDownloadProc.stdout.on('data', (data: Buffer) => {
+    if (code === 0) {
+      console.info(`[youtube] Download completed for ${next.video_id}`);
+      let finalPath: string | undefined;
+      try {
+        const files = fs.readdirSync(targetDir);
+        const matchedFile = files.find((f) => f.includes(`[${next.video_id}]`) && !f.endsWith('.json') && !f.endsWith('.jpg') && !f.endsWith('.webp'));
+        finalPath = matchedFile ? path.join(targetDir, matchedFile) : undefined;
+      } catch {}
+
+      try {
+        db.prepare(`
+          UPDATE youtube_downloads
+          SET status = 'completed', progress_percent = 100, completed_at = ?, file_path = ?
+          WHERE profile_id = ? AND video_id = ?
+        `).run(new Date().toISOString(), finalPath || null, nextProfileId, next.video_id);
+      } catch {}
+    } else {
+      const reason = errMessage || `yt-dlp exited with code ${code}`;
+      log.error(`[youtube] Download failed for ${next.video_id}: ${reason}`);
+      try {
+        db.prepare("UPDATE youtube_downloads SET status = 'failed', error_message = ? WHERE profile_id = ? AND video_id = ?").run(
+          reason,
+          nextProfileId,
+          next.video_id
+        );
+      } catch {}
+    }
+
+    // Process next item in queue
+    setTimeout(() => processNextDownload(), 1000);
+  };
+
+  proc.stdout.on('data', (data: Buffer) => {
     const text = data.toString();
     // Example stdout: [download]  45.2% of 1.25GiB at 12.3MiB/s ETA 00:45
     const match = text.match(/\[download\]\s+([\d.]+)%\s+of\s+~?([\w.]+)\s+at\s+([\w./]+)\s+ETA\s+([\d:]+)/);
@@ -1206,37 +1304,16 @@ export function processNextDownload(): void {
     }
   });
 
-  activeDownloadProc.stderr.on('data', (data: Buffer) => {
+  proc.stderr.on('data', (data: Buffer) => {
     log.warn(`[youtube dl stderr]: ${data.toString()}`);
   });
 
-  activeDownloadProc.on('close', (code: number) => {
-    activeDownloadProc = null;
-    currentDownloadingKey = null;
+  proc.on('error', (err: Error) => {
+    finishDownload(null, `Failed spawning yt-dlp: ${err.message}`);
+  });
 
-    if (code === 0) {
-      console.info(`[youtube] Download completed for ${next.video_id}`);
-      // Find downloaded file
-      const files = fs.readdirSync(targetDir);
-      const matchedFile = files.find((f) => f.includes(`[${next.video_id}]`) && !f.endsWith('.json') && !f.endsWith('.jpg') && !f.endsWith('.webp'));
-      const finalPath = matchedFile ? path.join(targetDir, matchedFile) : undefined;
-
-      db.prepare(`
-        UPDATE youtube_downloads
-        SET status = 'completed', progress_percent = 100, completed_at = ?, file_path = ?
-        WHERE profile_id = ? AND video_id = ?
-      `).run(new Date().toISOString(), finalPath || null, nextProfileId, next.video_id);
-    } else {
-      log.error(`[youtube] Download failed for ${next.video_id} with exit code ${code}`);
-      db.prepare("UPDATE youtube_downloads SET status = 'failed', error_message = ? WHERE profile_id = ? AND video_id = ?").run(
-        `yt-dlp exited with code ${code}`,
-        nextProfileId,
-        next.video_id
-      );
-    }
-
-    // Process next item in queue
-    setTimeout(() => processNextDownload(), 1000);
+  proc.on('close', (code: number | null) => {
+    finishDownload(code);
   });
 }
 
@@ -1315,7 +1392,19 @@ export function getLocalYouTubeArchive(profileId?: string): YouTubeArchiveItem[]
     log.error('Failed reading YouTube archive:', err);
   }
 
-  return items.sort((a, b) => (a.modifiedAt < b.modifiedAt ? 1 : -1));
+  const sorted = items.sort((a, b) => (a.modifiedAt < b.modifiedAt ? 1 : -1));
+  try {
+    const summaries = getCachedYouTubeSummaries(sorted.map(i => i.id));
+    if (summaries.size > 0) {
+      return sorted.map(i => {
+        const s = summaries.get(i.id);
+        return s ? { ...i, aiOneLiner: s.oneLiner, aiSummary: s.bullets } : i;
+      });
+    }
+  } catch {
+    // Summary cache optional.
+  }
+  return sorted;
 }
 
 
@@ -1448,18 +1537,36 @@ export function saveYouTubeAuth(profileId: string, cookiesText: string, accountN
 }
 
 /**
- * Get connected status for a profile
+ * Get connected status for a profile (never returns raw cookiesText to API callers)
  */
-export function getYouTubeAuth(profileId: string): { connected: boolean; accountName?: string; avatarUrl?: string; cookiesText?: string } {
+export function getYouTubeAuth(profileId: string): { connected: boolean; authenticated: boolean; accountName?: string; avatarUrl?: string } {
   ensureYouTubeTables();
   try {
     const db = stateDatabase();
-    const row = db.prepare('SELECT account_name, avatar_url, cookies_text FROM youtube_profile_auth WHERE profile_id = ?').get(profileId) as any;
+    const row = db.prepare('SELECT account_name, avatar_url FROM youtube_profile_auth WHERE profile_id = ?').get(profileId) as any;
     if (row) {
-      return { connected: true, accountName: row.account_name, avatarUrl: row.avatar_url, cookiesText: row.cookies_text };
+      return { connected: true, authenticated: true, accountName: row.account_name, avatarUrl: row.avatar_url };
     }
   } catch {}
-  return { connected: false };
+  return { connected: false, authenticated: false };
+}
+
+function getYouTubeAuthCookies(profileId: string): string | null {
+  ensureYouTubeTables();
+  try {
+    const db = stateDatabase();
+    const row = db.prepare('SELECT cookies_text FROM youtube_profile_auth WHERE profile_id = ?').get(profileId) as { cookies_text?: string } | undefined;
+    return row?.cookies_text || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTempCookieFile(profileId: string, cookiesText: string): string {
+  const hash = crypto.createHash('sha256').update(`${profileId}:${crypto.randomBytes(16).toString('hex')}`).digest('hex').slice(0, 32);
+  const filePath = path.join(os.tmpdir(), `yt_cookie_${hash}.txt`);
+  fs.writeFileSync(filePath, cookiesText, { encoding: 'utf-8', mode: 0o600 });
+  return filePath;
 }
 
 /**
@@ -1470,6 +1577,10 @@ export function deleteYouTubeAuth(profileId: string): boolean {
   try {
     const db = stateDatabase();
     db.prepare('DELETE FROM youtube_profile_auth WHERE profile_id = ?').run(profileId);
+    const legacyName = `yt_cookie_${path.basename(profileId)}.txt`;
+    if (/^[\w.-]+$/.test(legacyName)) {
+      try { fs.rmSync(path.join(os.tmpdir(), legacyName), { force: true }); } catch {}
+    }
     invalidateYouTubeRecommendationsCache(profileId);
     return true;
   } catch {
@@ -1540,7 +1651,7 @@ export async function getYouTubeRecommendations(profileId?: string, forceRefresh
   // If we have valid cached recommendations with actual sections, return immediately (<1ms)
   if (!forceRefresh && existing && existing.data.sections.length > 0 && now - existing.timestamp < RECOMMENDATIONS_CACHE_TTL) {
     // Refresh local archive dynamically so newly downloaded videos appear right away
-    const archive = getLocalYouTubeArchive();
+    const archive = getLocalYouTubeArchive(profileId);
     const localArchiveResults: YouTubeSearchResult[] = archive.slice(0, 15).map((a) => ({
       id: a.id,
       title: a.title,
@@ -1573,11 +1684,10 @@ export async function getYouTubeRecommendations(profileId?: string, forceRefresh
   // 1. Check if profile is logged in with YouTube cookies
   let cookieFile: string | undefined;
   if (profileId) {
-    const auth = getYouTubeAuth(profileId);
-    if (auth.connected && auth.cookiesText) {
+    const cookiesText = getYouTubeAuthCookies(profileId);
+    if (cookiesText) {
       try {
-        cookieFile = path.join(os.tmpdir(), `yt_cookie_${profileId}.txt`);
-        fs.writeFileSync(cookieFile, auth.cookiesText, 'utf-8');
+        cookieFile = writeTempCookieFile(profileId, cookiesText);
       } catch (e) {
         log.warn('Failed writing YouTube cookie file:', e);
       }
@@ -1596,6 +1706,9 @@ export async function getYouTubeRecommendations(profileId?: string, forceRefresh
       personalizedFeed = pFeed;
       subscriptionFeed = sFeed;
     } catch {}
+    finally {
+      try { fs.rmSync(cookieFile, { force: true }); } catch {}
+    }
   }
 
   // 3. Subscribed Channels latest uploads from HomeStream local subscriptions
@@ -1758,19 +1871,23 @@ export async function getYouTubeMixTracks(
 
   let cookieFile: string | undefined;
   if (profileId) {
-    const auth = getYouTubeAuth(profileId);
-    if (auth.connected && auth.cookiesText) {
+    const cookiesText = getYouTubeAuthCookies(profileId);
+    if (cookiesText) {
       try {
-        cookieFile = path.join(os.tmpdir(), `yt_cookie_${profileId}.txt`);
-        if (!fs.existsSync(cookieFile)) {
-          fs.writeFileSync(cookieFile, auth.cookiesText, 'utf-8');
-        }
+        cookieFile = writeTempCookieFile(profileId, cookiesText);
       } catch {}
     }
   }
 
   const mixUrl = `https://www.youtube.com/watch?v=${cleanSeed}&list=${cleanList}`;
-  const items = await searchYouTubeViaYtDlp(mixUrl, 20, cookieFile).catch(() => []);
+  let items: YouTubeSearchResult[] = [];
+  try {
+    items = await searchYouTubeViaYtDlp(mixUrl, 20, cookieFile).catch(() => []);
+  } finally {
+    if (cookieFile) {
+      try { fs.rmSync(cookieFile, { force: true }); } catch {}
+    }
+  }
   return {
     title: items[0]?.title ? `Mix · ${items[0].title}` : 'YouTube Mix',
     items: items.filter((item) => !item.isMix && /^[a-zA-Z0-9_-]{11}$/.test(item.id)),

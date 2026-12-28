@@ -5,6 +5,13 @@ import { TmdbClient } from '@/lib/tmdb';
 import { resolveProfileId } from '@/lib/profiles';
 import { getStreamProgressMap, getCatalogStreamDetails } from '@/lib/stream-progress';
 import { getNativeItemById, getNativeTmdbIdMap } from '@/lib/native-media';
+import { contentKey } from '@/lib/recommendation-signals';
+import { getProfileLlmAdjustments, getTitleVibes } from '@/recommender/llm-critic';
+import {
+  generateSpoilerSafeSeriesRecap,
+  getCachedSeriesRecap,
+  getWatchedEpisodesWatermark,
+} from '@/lib/ai-features';
 import {
   MOCK_HERO_ITEM,
   MOCK_CONTINUE_WATCHING,
@@ -15,6 +22,44 @@ import {
 import { MediaItem } from '@/types';
 
 export const revalidate = 0;
+
+async function enrichMediaItemWithAi(
+  item: MediaItem,
+  profileId: string,
+  options: { generateRecap: boolean },
+): Promise<MediaItem> {
+  try {
+    const key = contentKey(item);
+    const vibe = getTitleVibes([key]).get(key);
+    const adj = getProfileLlmAdjustments(profileId, [key]).get(key);
+    const next: MediaItem = {
+      ...item,
+      ...(vibe ? {
+        vibes: vibe.vibes,
+        pacing: vibe.pacing,
+        mood: vibe.mood,
+        ...(vibe.cognitiveLoad ? { cognitiveLoad: vibe.cognitiveLoad } : {}),
+        ...(vibe.endingType ? { endingType: vibe.endingType } : {}),
+        ...(vibe.hook ? { aiHook: vibe.hook } : {}),
+      } : {}),
+      ...(adj?.reason ? { aiReason: adj.reason } : {}),
+    };
+    const watermark = getWatchedEpisodesWatermark(item);
+    if (watermark) {
+      next.hasRecapAvailable = true;
+      const cached = getCachedSeriesRecap(key, watermark.upToKey);
+      if (cached) {
+        next.aiRecap = { upToLabel: watermark.upToLabel, summary: cached };
+      } else if (options.generateRecap) {
+        const generated = await generateSpoilerSafeSeriesRecap(item, watermark);
+        if (generated) next.aiRecap = generated;
+      }
+    }
+    return next;
+  } catch {
+    return item;
+  }
+}
 
 async function handleGET(
   request: HttpRequest,
@@ -29,11 +74,15 @@ async function handleGET(
     request.nextUrl.searchParams.get('userId') ||
     request.cookies.get('homeflix_profile_id')?.value;
   const effectiveProfile = (await resolveProfileId(profileId)) || 'default';
+  const generateRecap = request.nextUrl.searchParams.get('recap') === '1';
 
   if (id.startsWith('nat-')) {
     const nativeItem = getNativeItemById(id, effectiveProfile);
     if (nativeItem) {
-      return HttpResponse.json({ item: nativeItem }, { headers: { 'Cache-Control': 'no-store' } });
+      return HttpResponse.json(
+        { item: await enrichMediaItemWithAi(nativeItem, effectiveProfile, { generateRecap }) },
+        { headers: { 'Cache-Control': 'no-store' } },
+      );
     }
     return HttpResponse.json({ error: 'Native media item not found' }, { status: 404 });
   }
@@ -159,7 +208,7 @@ async function handleGET(
           const movieItem = await tmdb.getMovieDetails(tmdbId);
           if (movieItem) {
             return HttpResponse.json(
-              { item: hydrateStreamProgress(attachNativeMatch(movieItem)) },
+              { item: await enrichMediaItemWithAi(hydrateStreamProgress(attachNativeMatch(movieItem)), effectiveProfile, { generateRecap }) },
               { headers: { 'Cache-Control': 'no-store' } }
             );
           }
@@ -167,7 +216,7 @@ async function handleGET(
           const tvItem = await tmdb.getTvDetails(tmdbId);
           if (tvItem) {
             return HttpResponse.json(
-              { item: hydrateStreamProgress(attachNativeMatch(tvItem)) },
+              { item: await enrichMediaItemWithAi(hydrateStreamProgress(attachNativeMatch(tvItem)), effectiveProfile, { generateRecap }) },
               { headers: { 'Cache-Control': 'no-store' } }
             );
           }
@@ -175,14 +224,14 @@ async function handleGET(
           const movieItem = await tmdb.getMovieDetails(tmdbId);
           if (movieItem) {
             return HttpResponse.json(
-              { item: hydrateStreamProgress(attachNativeMatch(movieItem)) },
+              { item: await enrichMediaItemWithAi(hydrateStreamProgress(attachNativeMatch(movieItem)), effectiveProfile, { generateRecap }) },
               { headers: { 'Cache-Control': 'no-store' } }
             );
           }
           const tvItem = await tmdb.getTvDetails(tmdbId);
           if (tvItem) {
             return HttpResponse.json(
-              { item: hydrateStreamProgress(attachNativeMatch(tvItem)) },
+              { item: await enrichMediaItemWithAi(hydrateStreamProgress(attachNativeMatch(tvItem)), effectiveProfile, { generateRecap }) },
               { headers: { 'Cache-Control': 'no-store' } }
             );
           }

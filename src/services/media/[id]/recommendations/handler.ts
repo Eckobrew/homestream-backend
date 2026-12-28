@@ -1,4 +1,7 @@
 import { systemRecommender } from '@/recommender/system';
+import { isKidsProfile } from '@/recommender/registry';
+import { retrieveGpuCatalogNeighbors } from '@/recommender/llm-ultimate';
+import { contentKey } from '@/lib/recommendation-signals';
 import { resolveProfileId } from '@/lib/profiles';
 import { withParentalControls } from '@/lib/parental-controls';
 import { HttpRequest, HttpResponse } from '@/http';
@@ -82,6 +85,26 @@ async function handleGET(request: HttpRequest, { params }: { params: Promise<{ i
       return true;
     })
     .slice(0, 24);
+
+  const seedKey = seed ? contentKey(seed) : (tmdb > 0 ? `${type === 'tv' ? 'Series' : 'Movie'}:${tmdb}` : '');
+  if (seedKey) {
+    try {
+      const existingKeys = new Set(recommendations.map(contentKey));
+      if (seed) existingKeys.add(contentKey(seed));
+      if (tmdb > 0) existingKeys.add(`${type === 'tv' ? 'Series' : 'Movie'}:${tmdb}`);
+      const gpuNeighbors = retrieveGpuCatalogNeighbors(seedKey, {
+        limit: 8,
+        isKids: isKidsProfile(profile),
+        profileId: profile,
+        excludeKeys: existingKeys,
+      });
+      if (gpuNeighbors.length) {
+        recommendations = [...recommendations, ...gpuNeighbors].slice(0, 24);
+      }
+    } catch {
+      // GPU semantic neighbors are optional.
+    }
+  }
 
   recommendations=await systemRecommender.related(profile,recommendations,seed);
   return HttpResponse.json({ success: true, source, recommendations }, { headers: { 'Cache-Control': 'no-store' } });

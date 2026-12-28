@@ -21,6 +21,7 @@ import {
   importSpotifyPlaylists,
   importExportifyPlaylists,
 } from '@/lib/music';
+import { selectTracksForMoodPrompt } from '@/lib/ai-features';
 import { withParentalControls } from '@/lib/parental-controls';
 
 async function get(request: HttpRequest) {
@@ -52,8 +53,9 @@ async function get(request: HttpRequest) {
 
     if (route === 'music') {
       const q = request.nextUrl.searchParams.get('q')?.trim() || '';
+      const mood = request.nextUrl.searchParams.get('mood')?.trim() || '';
       const offset = Math.min(100000, Number(request.nextUrl.searchParams.get('offset')) || 0);
-      const data = await getAlbums(q, offset, profileId);
+      const data = await getAlbums(q, offset, profileId, mood || undefined);
       return json(data);
     }
 
@@ -158,8 +160,21 @@ async function post(request: HttpRequest) {
   const route = request.nextUrl.pathname.replace(/^\/api\/(?:mobile\/v1\/|v1\/)?/, '');
 
   if (route === 'music/playlists' && body?.name) {
-    const pl = await createPlaylist(profileId, body.name, body.description);
-    return HttpResponse.json({ success: true, playlist: pl });
+    const moodPrompt = typeof body.moodPrompt === 'string' ? body.moodPrompt.trim() : '';
+    const pl = await createPlaylist(profileId, body.name, body.description || (moodPrompt ? `AI Mood Mix: ${moodPrompt}` : undefined));
+    let tracksAdded = 0;
+    if (moodPrompt) {
+      try {
+        const tracks = await selectTracksForMoodPrompt(profileId || 'default', moodPrompt, { limit: 20 });
+        for (const tr of tracks) {
+          const ok = await addTrackToPlaylist(pl.id, tr.id, profileId);
+          if (ok) tracksAdded++;
+        }
+      } catch {
+        // Keep created playlist even if mood matching fails.
+      }
+    }
+    return HttpResponse.json({ success: true, playlist: pl, ...(moodPrompt ? { tracksAdded } : {}) });
   }
 
   if (

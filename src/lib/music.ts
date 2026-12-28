@@ -1,17 +1,64 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fetch } from '@/upstream';
-import { readState, stateDatabase, dataDirectory } from '@/state/database';
+import { readState, stateDatabase, stateTransaction, dataDirectory } from '@/state/database';
 import { getServerConfig } from './config';
 import { SlskdClient, type SlskdTransfer } from './slskd';
 import { extractSpotifyTargets, getSpotifyPlaylist, getSpotifyUserPlaylists } from './spotify';
 import { isExportifyCsv, parseExportifyCsv, parseExportifyZip } from './exportify';
+import { getMusicAlbumVibes, listAvailableMusicMoods } from './ai-features';
 import type { MusicAlbum, MusicTrack, RequestedItem, Playlist, PlaylistTrack } from '@/types';
 
+const execFileAsync = promisify(execFile);
+
 export const safeMusicId = (id: string) => /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+
+function safeArtworkKey(id: string): string {
+  return safeMusicId(id) ? id : createHash('sha256').update(id).digest('hex').slice(0, 32);
+}
+
+function detectImageFormat(buf: Buffer): { ext: '.png' | '.jpg' | '.webp'; contentType: string } | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return { ext: '.png', contentType: 'image/png' };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: '.jpg', contentType: 'image/jpeg' };
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { ext: '.webp', contentType: 'image/webp' };
+  }
+  return null;
+}
+
+function writeArtworkAtomically(cacheDir: string, targetId: string, buffer: Buffer): { filePath: string; contentType: string } | null {
+  const format = detectImageFormat(buffer);
+  if (!format || buffer.length < 32 || buffer.length > 20 * 1024 * 1024) return null;
+  const resolvedDir = path.resolve(cacheDir);
+  const key = safeArtworkKey(targetId);
+  const dest = path.resolve(resolvedDir, `${key}${format.ext}`);
+  if (!dest.startsWith(resolvedDir + path.sep)) return null;
+  const tmp = path.resolve(resolvedDir, `${key}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(tmp, buffer);
+    fs.renameSync(tmp, dest);
+    return { filePath: dest, contentType: format.contentType };
+  } catch {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    return null;
+  }
+}
+
+function findCachedArtwork(cacheDir: string, id: string): { filePath: string; contentType: string } | null {
+  const key = safeArtworkKey(id);
+  for (const [ext, contentType] of [['.jpg', 'image/jpeg'], ['.png', 'image/png'], ['.webp', 'image/webp']] as const) {
+    const candidate = path.join(cacheDir, `${key}${ext}`);
+    if (fs.existsSync(candidate)) return { filePath: candidate, contentType };
+  }
+  return null;
+}
 
 export function resolveDefaultProfileId(): string {
   try {
@@ -665,11 +712,17 @@ export async function searchMusicBrainz(query: string, profileId?: string): Prom
 /**
  * List library albums for a profile or search both local and remote.
  */
-export async function getAlbums(query = '', offset = 0, profileId?: string): Promise<{ configured: boolean; albums: MusicAlbum[]; total: number }> {
+export async function getAlbums(
+  query = '',
+  offset = 0,
+  profileId?: string,
+  mood?: string,
+): Promise<{ configured: boolean; albums: MusicAlbum[]; total: number; availableMoods?: string[] }> {
   ensureMusicTables();
   initMusicLibrary();
   const db = stateDatabase();
   const pid = profileId || resolveDefaultProfileId();
+  const availableMoods = (() => { try { return listAvailableMusicMoods(); } catch { return []; } })();
 
   if (query.trim()) {
     const albums = await searchMusicBrainz(query.trim(), pid);
@@ -677,11 +730,42 @@ export async function getAlbums(query = '', offset = 0, profileId?: string): Pro
       configured: true,
       albums: albums.slice(offset, offset + 50),
       total: albums.length,
+      ...(availableMoods.length ? { availableMoods } : {}),
     };
   }
 
   const requestedRows = db.prepare('SELECT musicbrainz_id FROM music_requests').all() as { musicbrainz_id: string }[];
   const requestedSet = new Set(requestedRows.map(r => r.musicbrainz_id));
+
+  const rows = db.prepare(`
+    SELECT m.*, p.added_at FROM profile_music_albums p
+    JOIN music_albums m ON m.id = p.album_id
+    WHERE p.profile_id = ? AND m.in_library = 1
+    ORDER BY p.added_at DESC, m.title ASC
+    LIMIT 500
+  `).all(pid) as any[];
+
+  const moodMap: Map<string, { moods: string[]; energy: string }> = (() => { try { return getMusicAlbumVibes(rows.map(r => String(r.id))); } catch { return new Map(); } })();
+  const moodFilter = (mood || '').toLowerCase().trim();
+
+  let albums: MusicAlbum[] = rows.map(r => {
+    const base = rowToMusicAlbum({
+      ...r,
+      requested: requestedSet.has(r.id) || (r.musicbrainz_id && requestedSet.has(r.musicbrainz_id)),
+    }, true, true);
+    const v = moodMap.get(String(r.id));
+    return v ? { ...base, moods: v.moods, energy: v.energy } : base;
+  });
+
+  if (moodFilter) {
+    albums = albums.filter(a => (a.moods || []).some((m: string) => m.toLowerCase() === moodFilter));
+    return {
+      configured: true,
+      albums: albums.slice(offset, offset + 200),
+      total: albums.length,
+      ...(availableMoods.length ? { availableMoods } : {}),
+    };
+  }
 
   const totalRow = db.prepare(`
     SELECT COUNT(*) as count FROM profile_music_albums p
@@ -689,23 +773,11 @@ export async function getAlbums(query = '', offset = 0, profileId?: string): Pro
     WHERE p.profile_id = ? AND m.in_library = 1
   `).get(pid) as { count: number } | undefined;
 
-  const rows = db.prepare(`
-    SELECT m.*, p.added_at FROM profile_music_albums p
-    JOIN music_albums m ON m.id = p.album_id
-    WHERE p.profile_id = ? AND m.in_library = 1
-    ORDER BY p.added_at DESC, m.title ASC
-    LIMIT 200 OFFSET ?
-  `).all(pid, offset) as any[];
-
-  const albums = rows.map(r => rowToMusicAlbum({
-    ...r,
-    requested: requestedSet.has(r.id) || (r.musicbrainz_id && requestedSet.has(r.musicbrainz_id)),
-  }, true, true));
-
   return {
     configured: true,
-    albums,
-    total: totalRow?.count || 0,
+    albums: albums.slice(offset, offset + 200),
+    total: totalRow?.count || albums.length,
+    ...(availableMoods.length ? { availableMoods } : {}),
   };
 }
 
@@ -904,20 +976,20 @@ export async function getAlbumArtwork(albumId: string, signal?: AbortSignal): Pr
   const cacheDir = path.join(dataDirectory(), 'music_artwork');
   fs.mkdirSync(cacheDir, { recursive: true });
   const targetId = local?.id || albumId;
-  const cachedFile = path.join(cacheDir, `${targetId}.jpg`);
-  if (fs.existsSync(cachedFile)) {
+  const existingCached = findCachedArtwork(cacheDir, targetId);
+  if (existingCached) {
     if (local?.id && !local.cover_path) {
-      try { db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(cachedFile, local.id); } catch {}
+      try { db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(existingCached.filePath, local.id); } catch {}
     }
-    return { filePath: cachedFile, contentType: 'image/jpeg' };
+    return existingCached;
   }
   if (local?.musicbrainz_id) {
-    const mbCache = path.join(cacheDir, `${local.musicbrainz_id}.jpg`);
-    if (fs.existsSync(mbCache)) {
+    const mbCached = findCachedArtwork(cacheDir, local.musicbrainz_id);
+    if (mbCached) {
       if (local?.id && !local.cover_path) {
-        try { db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(mbCache, local.id); } catch {}
+        try { db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(mbCached.filePath, local.id); } catch {}
       }
-      return { filePath: mbCache, contentType: 'image/jpeg' };
+      return mbCached;
     }
   }
 
@@ -940,10 +1012,11 @@ export async function getAlbumArtwork(albumId: string, signal?: AbortSignal): Pr
       }
       if (bestCover && fs.existsSync(bestCover)) {
         try {
-          fs.copyFileSync(bestCover, cachedFile);
-          if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(cachedFile, local.id);
-          const ext = path.extname(bestCover).toLowerCase();
-          return { filePath: cachedFile, contentType: ext === '.png' ? 'image/png' : 'image/jpeg' };
+          const saved = writeArtworkAtomically(cacheDir, targetId, fs.readFileSync(bestCover));
+          if (saved) {
+            if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(saved.filePath, local.id);
+            return saved;
+          }
         } catch {}
       }
     } catch {}
@@ -955,16 +1028,20 @@ export async function getAlbumArtwork(albumId: string, signal?: AbortSignal): Pr
   // 4a. Try extracting embedded ID3/FLAC cover art via ffmpeg
   for (const tr of tracks) {
     if (tr.file_path && fs.existsSync(tr.file_path)) {
+      const tmpExtract = path.join(cacheDir, `${safeArtworkKey(targetId)}.${process.pid}.${randomUUID()}.extract.tmp`);
       try {
-        execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', tr.file_path, '-an', '-vcodec', 'copy', '-y', cachedFile], { stdio: 'ignore', timeout: 5000 });
-        if (fs.existsSync(cachedFile) && fs.statSync(cachedFile).size > 1000) {
-          const buf = fs.readFileSync(cachedFile);
-          const isPng = buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
-          const contentType = isPng ? 'image/png' : 'image/jpeg';
-          if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(cachedFile, local.id);
-          return { filePath: cachedFile, contentType };
+        await execFileAsync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', tr.file_path, '-an', '-vcodec', 'copy', '-frames:v', '1', '-f', 'image2', '-y', tmpExtract], { timeout: 5000 });
+        if (fs.existsSync(tmpExtract) && fs.statSync(tmpExtract).size > 1000) {
+          const saved = writeArtworkAtomically(cacheDir, targetId, fs.readFileSync(tmpExtract));
+          if (saved) {
+            if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(saved.filePath, local.id);
+            return saved;
+          }
         }
       } catch {}
+      finally {
+        try { if (fs.existsSync(tmpExtract)) fs.unlinkSync(tmpExtract); } catch {}
+      }
     }
   }
 
@@ -975,7 +1052,7 @@ export async function getAlbumArtwork(albumId: string, signal?: AbortSignal): Pr
     for (const tr of tracks) {
       if (tr.file_path && fs.existsSync(tr.file_path)) {
         try {
-          const probeOut = execFileSync('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_format', tr.file_path], { timeout: 4000, encoding: 'utf-8' });
+          const { stdout: probeOut } = await execFileAsync('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_format', tr.file_path], { timeout: 4000, encoding: 'utf-8' });
           const probeJson = JSON.parse(probeOut);
           const tags = probeJson?.format?.tags || {};
           for (const [k, v] of Object.entries(tags)) {
@@ -1022,14 +1099,13 @@ export async function getAlbumArtwork(albumId: string, signal?: AbortSignal): Pr
       });
 
       if (res.ok) {
-        const contentType = res.headers.get('content-type') || 'image/jpeg';
         const arrayBuf = await res.arrayBuffer();
         const buffer = Buffer.from(arrayBuf);
-        try {
-          fs.writeFileSync(cachedFile, buffer);
-          if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(cachedFile, local.id);
-        } catch {}
-        return { buffer, contentType };
+        const saved = writeArtworkAtomically(cacheDir, targetId, buffer);
+        if (saved) {
+          try { if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(saved.filePath, local.id); } catch {}
+          return { buffer, contentType: saved.contentType };
+        }
       }
     } catch {}
   }
@@ -1051,11 +1127,11 @@ export async function getAlbumArtwork(albumId: string, signal?: AbortSignal): Pr
           const imgRes = await fetch(imgUrl, { redirect: 'follow', signal: signal || AbortSignal.timeout(6000) });
           if (imgRes.ok) {
             const buffer = Buffer.from(await imgRes.arrayBuffer());
-            try {
-              fs.writeFileSync(cachedFile, buffer);
-              if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(cachedFile, local.id);
-            } catch {}
-            return { buffer, contentType: 'image/jpeg' };
+            const saved = writeArtworkAtomically(cacheDir, targetId, buffer);
+            if (saved) {
+              try { if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(saved.filePath, local.id); } catch {}
+              return { buffer, contentType: saved.contentType };
+            }
           }
         }
       }
@@ -1088,11 +1164,11 @@ export async function getAlbumArtwork(albumId: string, signal?: AbortSignal): Pr
           const imgRes = await fetch(dzImgUrl, { signal: signal || AbortSignal.timeout(6000) });
           if (imgRes.ok) {
             const buffer = Buffer.from(await imgRes.arrayBuffer());
-            try {
-              fs.writeFileSync(cachedFile, buffer);
-              if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(cachedFile, local.id);
-            } catch {}
-            return { buffer, contentType: 'image/jpeg' };
+            const saved = writeArtworkAtomically(cacheDir, targetId, buffer);
+            if (saved) {
+              try { if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(saved.filePath, local.id); } catch {}
+              return { buffer, contentType: saved.contentType };
+            }
           }
         }
       }
@@ -1113,11 +1189,11 @@ export async function getAlbumArtwork(albumId: string, signal?: AbortSignal): Pr
           const imgRes = await fetch(highResArt, { signal: signal || AbortSignal.timeout(6000) });
           if (imgRes.ok) {
             const buf = Buffer.from(await imgRes.arrayBuffer());
-            try {
-              fs.writeFileSync(cachedFile, buf);
-              if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(cachedFile, local.id);
-            } catch {}
-            return { buffer: buf, contentType: 'image/jpeg' };
+            const saved = writeArtworkAtomically(cacheDir, targetId, buf);
+            if (saved) {
+              try { if (local?.id) db.prepare('UPDATE music_albums SET cover_path=? WHERE id=?').run(saved.filePath, local.id); } catch {}
+              return { buffer: buf, contentType: saved.contentType };
+            }
           }
         }
       }
@@ -1138,11 +1214,11 @@ export async function getAlbumArtwork(albumId: string, signal?: AbortSignal): Pr
           const caaRes = await fetch(caaUrl, { redirect: 'follow', signal: signal || AbortSignal.timeout(6000) });
           if (caaRes.ok) {
             const buffer = Buffer.from(await caaRes.arrayBuffer());
-            try {
-              fs.writeFileSync(cachedFile, buffer);
-              if (local?.id) db.prepare('UPDATE music_albums SET cover_path=?, musicbrainz_id=? WHERE id=?').run(cachedFile, rg.id, local.id);
-            } catch {}
-            return { buffer, contentType: 'image/jpeg' };
+            const saved = writeArtworkAtomically(cacheDir, targetId, buffer);
+            if (saved) {
+              try { if (local?.id) db.prepare('UPDATE music_albums SET cover_path=?, musicbrainz_id=? WHERE id=?').run(saved.filePath, rg.id, local.id); } catch {}
+              return { buffer, contentType: saved.contentType };
+            }
           }
         }
       }
@@ -2080,12 +2156,14 @@ export async function deletePlaylist(playlistId: string, profileId?: string): Pr
   const db = stateDatabase();
   const pid = profileId || resolveDefaultProfileId();
 
-  const res = db.prepare('DELETE FROM playlists WHERE id=? AND profile_id=?').run(playlistId, pid);
-  if (res.changes > 0) {
-    db.prepare('DELETE FROM playlist_tracks WHERE playlist_id=?').run(playlistId);
-    return true;
-  }
-  return false;
+  return stateTransaction(db, () => {
+    const res = db.prepare('DELETE FROM playlists WHERE id=? AND profile_id=?').run(playlistId, pid);
+    if (res.changes > 0) {
+      db.prepare('DELETE FROM playlist_tracks WHERE playlist_id=?').run(playlistId);
+      return true;
+    }
+    return false;
+  });
 }
 
 export async function addTrackToPlaylist(playlistId: string, trackId: string, profileId?: string): Promise<boolean> {

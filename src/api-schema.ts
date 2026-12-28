@@ -34,7 +34,7 @@ add('config','POST',object({success:boolean,config:object(),error:text}),{action
 add('home','GET',object(),{pageSize:natural,cursor:{type:'string',maxLength:512}},undefined,{responseModel:'HomeResponse'});
 add('library/{type}','GET',object(),{search:text,letter:{type:'string',maxLength:1}},undefined,{responseModel:'LibraryResponse'});
 add('categories/{type}','GET',object({type:text,sections:list()}));
-add('media/{id}','GET',object(),{type:{type:'string',enum:['movie','tv']}},undefined,{responseModel:'MediaResponse'});
+add('media/{id}','GET',object(),{type:{type:'string',enum:['movie','tv']},recap:{type:'string',enum:['0','1']}},undefined,{responseModel:'MediaResponse'});
 add('media/{id}/recommendations','GET',object({success:boolean,source:text,recommendations:list(media)}),{tmdbId:natural,type:text});
 add('profiles','GET',object({profiles:list(profile),activeProfileId:text,needsSetup:boolean}),{includeAvailable:flag},undefined,{responseModel:'ProfilesResponse'});
 add('profiles','POST',object({success:boolean,profiles:list(profile),profile}),{},profilesBody);
@@ -48,8 +48,8 @@ add('syncplay','POST',object({success:boolean,room:object()}),{},object({action:
 add('search','GET',object({results:list(media),isDemoMode:boolean}),{q:text});
 add('downloads','GET',object({items:list()}));
 add('downloads/manager','GET',object(),{hash:text,profileId:id});
-add('downloads/manager','POST',object({success:boolean,message:text}),{},object({action:{type:'string',enum:['pause','resume','delete','add','sequential','file-priority','set-category','recheck','cancel-system']},hash:text,hashes:text,deleteFiles:boolean,urls:text,category:text,paused:boolean,fileIds:{anyOf:[text,list(integer)]},fileIndex:integer,priority:integer,id:text,queueId:text},['action']));
-const playbackQuery = { playbackSessionId:id, itemId:id, startTimeTicks:natural, forceTranscode:flag, canPlayHevc:flag, receiver:{type:'string',enum:['browser','cast','native-tv']}, videoCodecs:text,audioCodecs:text,videoCapabilities:text,maxWidth:natural,maxHeight:natural, tmdbId:natural, type:text, season:natural, episode:natural, title:text, versionId:id, audioIndex:natural, burnSubtitleIndex:natural };
+add('downloads/manager','POST',object({success:boolean,message:text,explanation:text,suggestion:text}),{},object({action:{type:'string',enum:['pause','resume','delete','add','sequential','file-priority','set-category','recheck','cancel-system','explain']},hash:text,hashes:text,deleteFiles:boolean,urls:text,category:text,paused:boolean,fileIds:{anyOf:[text,list(integer)]},fileIndex:integer,priority:integer,id:text,queueId:text,source:text,title:text,state:text,status:text,error:text,seeds:integer,leechers:integer},['action']));
+const playbackQuery = { playbackSessionId:id, itemId:id, startTimeTicks:natural, forceTranscode:flag, canPlayHevc:flag, receiver:{type:'string',enum:['browser','cast','native-tv']}, videoCodecs:text,audioCodecs:text,videoCapabilities:text,maxWidth:natural,maxHeight:natural, tmdbId:natural, type:{type:'string',enum:['movie','tv']}, season:natural, episode:natural, title:text, versionId:id, audioIndex:natural, burnSubtitleIndex:natural };
 add('playback','GET',object(),playbackQuery,undefined,{requiredQuery:['itemId'],responseModel:'PlaybackResponse'});
 add('playback/progress','POST',success,{},progress);
 add('playback/import-netflix','POST',object({success:boolean,totalRows:integer,parsedEntries:integer,matched:integer,imported:integer,skippedStale:integer,dryRun:boolean,matches:list(),unmatched:list(),stored:integer,resolvedEntries:integer,resolvedTitles:integer,distinctTitles:integer,blankRows:integer,unresolvedTitles:list(text),unresolved:list(),moviesMarked:integer,episodesMarked:integer,continueWatchingAdded:integer,continueWatchingSeries:list(text)}),{},object({csv:text,userId:id,dryRun:boolean,continueWatchingLimit:natural},['csv']));
@@ -73,7 +73,7 @@ add('books/progress','POST',success,{},object({bookId:id,location:text,percent:{
 add('books/request','POST',success,{},object({foreignBookId:id,title:text,author:text},['foreignBookId','title','author']));
 add('books/profile-book','POST',success,{},object({bookId:id},['bookId']));
 add('books/profile-book','DELETE',success,{bookId:id});
-add('music','GET',object(),{q:{type:'string',maxLength:200},offset:natural},undefined,{responseModel:'MusicResponse'});
+add('music','GET',object(),{q:{type:'string',maxLength:200},mood:{type:'string',maxLength:40},offset:natural},undefined,{responseModel:'MusicResponse'});
 add('music/album','GET',object(),{albumId:id},undefined,{requiredQuery:['albumId'],responseModel:'MusicAlbumResponse'});
 add('music/artwork','GET',object(),{albumId:id,trackId:id,id:id},undefined,{binary:true,public:true});
 add('music/stream','GET',object(),{trackId:id},undefined,{requiredQuery:['trackId'],binary:true});
@@ -84,7 +84,7 @@ add('music/profile-album','POST',success,{},object({albumId:id}));
 add('music/profile-album','DELETE',success,{albumId:id});
 add('music/album','DELETE',success,{albumId:id});
 add('music/playlists','GET',object(),{profileId:id});
-add('music/playlists','POST',object({success:boolean,playlist:object()}),{},object({name:text,description:text},['name']));
+add('music/playlists','POST',object({success:boolean,playlist:object(),tracksAdded:integer}),{},object({name:text,description:text,moodPrompt:text},['name']));
 add('music/playlists/import','POST',object({success:boolean,message:text,playlists:list(),totalTracksQueued:integer}),{},object({url:text,urls:{anyOf:[largeText,list(largeText)]},spotifyUrl:text,csv:largeText,files:list(object({name:text,content:largeText})),zipBase64:largeText,playlistName:text}));
 add('music/playlists/import-spotify','POST',object({success:boolean,message:text,playlists:list(),totalTracksQueued:integer}),{},object({url:text,urls:{anyOf:[largeText,list(largeText)]},spotifyUrl:text}));
 add('music/playlists/import-exportify','POST',object({success:boolean,message:text,playlists:list(),totalTracksQueued:integer}),{},object({csv:largeText,files:list(object({name:text,content:largeText})),zipBase64:largeText,playlistName:text}));
@@ -116,6 +116,7 @@ add('youtube/subscriptions/check','POST',object({success:boolean,downloadedCount
 add('youtube/queue','GET',object(),{},undefined,{responseModel:'YouTubeQueueResponse'});
 add('youtube/queue','DELETE',success,{videoId:id},undefined,{requiredQuery:['videoId']});
 add('youtube/archive','GET',object(),{},undefined,{responseModel:'YouTubeArchiveResponse'});
+add('youtube/summary','POST',object({success:boolean,videoId:id,oneLiner:text,bullets:list(text)}),{},object({videoId:id,title:text,channelName:text,description:text,filePath:text},['videoId','title']));
 add('youtube/stream-local','GET',object(),{path:text},undefined,{requiredQuery:['path'],binary:true});
 add('youtube/thumbnail','GET',object(),{path:text},undefined,{requiredQuery:['path'],binary:true,public:true});
 add('sessions','GET',object({localNetwork:boolean,sessions:list(),tvDevices:list()}),{excludeDeviceId:text},undefined);
@@ -124,9 +125,9 @@ add('sessions/command','POST',object({ok:boolean,command:object()}),{},object({t
 add('sessions/commands','GET',object(),{deviceId:text},undefined,{requiredQuery:['deviceId'],binary:true});
 add('cast-bridge/devices','GET',object({devices:list()}));
 add('cast-bridge/status','GET',object(),{deviceId:text});
-add('cast-bridge/load','POST',object(),{},object({deviceId:text,mediaUrl:text,contentType:text,title:text,subtitle:text,artworkUrl:text,startPositionSeconds:{type:'number',minimum:0}},['deviceId','mediaUrl']));
-add('cast-bridge/control','POST',object(),{},object({deviceId:text,action:text,positionSeconds:{type:'number',minimum:0},volume:{type:'number',minimum:0,maximum:1},muted:boolean},['deviceId','action']));
-add('recommendations','GET',object(),{userId:id,metrics:flag});
+add('cast-bridge/load','POST',object(),{},{ ...object({deviceId:text,contentUrl:text,mediaUrl:text,contentType:text,title:text,subtitle:text,artworkUrl:text,currentTime:{type:'number',minimum:0},startPositionSeconds:{type:'number',minimum:0}},['deviceId']), anyOf:[{required:['contentUrl']},{required:['mediaUrl']}] });
+add('cast-bridge/control','POST',object(),{},object({deviceId:text,action:{type:'string',enum:['play','pause','seek','volume','mute','stop']},value:{anyOf:[{type:'number'},{type:'boolean'}]},positionSeconds:{type:'number',minimum:0},volume:{type:'number',minimum:0,maximum:1},muted:boolean},['action']));
+add('recommendations','GET',object(),{userId:id,metrics:flag,togetherWith:id});
 add('recommendations','POST',success,{userId:id},object({action:{type:'string',enum:['rating','events','presentation','setup','setupDone','reset']},item:media,rating:{type:'integer',minimum:-1,maximum:2},onboarding:boolean,items:{type:'array',maxItems:12,items:media},events:{type:'array',maxItems:32,items:object()}},['action']));
 add('watchlist','GET',object({items:list()}));
 add('watchlist','POST',object({success:boolean,item:object(),items:list()}),{},object({itemId:id,title:text,type:text,posterUrl:text,year:integer},['itemId','title']));
@@ -138,7 +139,7 @@ add('collections','GET',object({collections:list()}));
 add('collections','POST',object({success:boolean,collection:object(),collections:list()}),{},object({action:text,name:text,description:text,isShared:boolean,collectionId:id,itemId:id}));
 add('collections','DELETE',object({success:boolean,collections:list()}),{id:id},undefined,{requiredQuery:['id']});
 export const webOperations = operations;
-const shared = ['recommendations','auto-requests','recommender','integrations','requested','watchlist','profile-prefs','collections','music','music/album','music/artwork','music/stream','music/download','music/import-status','music/request','music/profile-album','music/playlists','music/playlists/import','music/playlists/import-spotify','music/playlists/import-exportify','music/playlist','music/playlist/track','youtube/search','youtube/mix','youtube/stream','youtube/stream-video','youtube/progress','youtube/continue-watching','youtube/auth','youtube/recommendations','youtube/download','youtube/subscriptions','youtube/subscriptions/check','youtube/queue','youtube/archive','youtube/stream-local','youtube/thumbnail','sessions','sessions/heartbeat','sessions/command','sessions/commands','home','library/{type}','categories/{type}','media/{id}','media/{id}/recommendations','search','downloads','downloads/manager','playback','request','subtitles','trailer','stream/torrent'];
+const shared = ['recommendations','auto-requests','recommender','integrations','requested','watchlist','profile-prefs','collections','music','music/album','music/artwork','music/stream','music/download','music/import-status','music/request','music/profile-album','music/playlists','music/playlists/import','music/playlists/import-spotify','music/playlists/import-exportify','music/playlist','music/playlist/track','youtube/search','youtube/mix','youtube/stream','youtube/stream-video','youtube/progress','youtube/continue-watching','youtube/auth','youtube/recommendations','youtube/download','youtube/subscriptions','youtube/subscriptions/check','youtube/queue','youtube/archive','youtube/summary','youtube/stream-local','youtube/thumbnail','sessions','sessions/heartbeat','sessions/command','sessions/commands','home','library/{type}','categories/{type}','media/{id}','media/{id}/recommendations','search','downloads','downloads/manager','playback','request','subtitles','trailer','stream/torrent'];
 export const mobileOperations: Operation[] = operations.filter(({ path }) =>
   shared.includes(path) || path === 'native/stream' || path === 'native/library' || path === 'syncplay' || path === 'accounts'
     || path === 'books' || path.startsWith('books/')

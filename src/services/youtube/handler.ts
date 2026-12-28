@@ -2,6 +2,7 @@ import { getServerConfig } from '@/lib/config';
 import { streamLocalFile } from '@/media/local-file';
 import { HttpRequest, HttpResponse } from '@/http';
 import { withParentalControls } from '@/lib/parental-controls';
+import { requestParentalProfile } from '@/lib/parental-runtime';
 import {
   searchYouTube,
   resolveStreamUrl,
@@ -26,6 +27,7 @@ import {
   getYouTubeRecommendations,
   getYouTubeMixTracks,
 } from '@/lib/youtube';
+import { summarizeYouTubeVideo } from '@/lib/ai-features';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -46,6 +48,8 @@ function confinedYouTubeFile(storagePath: string, relativePath: string): string 
 }
 
 function resolveYouTubeProfileId(request: HttpRequest, body?: Record<string, unknown> | null): string {
+  const pinned = requestParentalProfile();
+  if (pinned?.id) return pinned.id;
   const fromBody = typeof body?.profileId === 'string' && body.profileId.trim()
     ? body.profileId.trim()
     : typeof body?.userId === 'string' && body.userId.trim()
@@ -206,9 +210,26 @@ async function handleGET(request: HttpRequest) {
     const filePath = confinedYouTubeFile(storagePath, rawPath);
     if (!filePath) return new HttpResponse(null, { status: 404 });
 
-    let contentType = 'image/webp';
-    if (filePath.endsWith('.jpg') || filePath.endsWith('.jpeg')) contentType = 'image/jpeg';
-    else if (filePath.endsWith('.png')) contentType = 'image/png';
+    const ext = path.extname(filePath).toLowerCase();
+    const mimeByExt: Record<string, string> = {
+      '.webp': 'image/webp',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+    };
+    const contentType = mimeByExt[ext];
+    if (!contentType) return new HttpResponse(null, { status: 404 });
+
+    if (request.method === 'HEAD') {
+      return new HttpResponse(null, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': String(fs.statSync(filePath).size),
+          'Cache-Control': 'public, max-age=86400',
+        },
+      });
+    }
 
     const fileStream = fs.createReadStream(filePath);
     const webStream = Readable.toWeb(fileStream) as unknown as BodyInit;
@@ -229,6 +250,29 @@ async function handlePOST(request: HttpRequest) {
   if (getServerConfig().youtubeEnabled === false && !/youtube\/(stream-video|thumbnail)$/.test(request.nextUrl.pathname)) return HttpResponse.json({ error: 'YouTube section is disabled' }, { status: 403 });
   const pathname = request.nextUrl.pathname;
   const route = pathname.replace(/^\/api\/(?:mobile\/v1\/|v1\/)?/, '');
+
+  if (route === 'youtube/summary') {
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body.videoId !== 'string' || !/^[a-zA-Z0-9_-]{11}$/.test(body.videoId) || typeof body.title !== 'string' || !body.title.trim()) {
+      return HttpResponse.json({ error: 'Valid videoId and title are required' }, { status: 400 });
+    }
+    const storageRoot = getYouTubeStoragePath();
+    const safeFilePath = typeof body.filePath === 'string' && body.filePath.trim()
+      ? confinedYouTubeFile(storageRoot, body.filePath.trim()) || (fs.existsSync(body.filePath.trim()) && body.filePath.startsWith(storageRoot) ? body.filePath.trim() : undefined)
+      : undefined;
+    const summary = await summarizeYouTubeVideo({
+      videoId: body.videoId,
+      title: body.title.trim(),
+      channelName: typeof body.channelName === 'string' ? body.channelName.trim() : undefined,
+      description: typeof body.description === 'string' ? body.description.trim() : undefined,
+      filePath: safeFilePath,
+      storageRoot,
+    }, { allowFallback: true });
+    if (!summary) {
+      return HttpResponse.json({ error: 'AI summary is currently unavailable' }, { status: 503 });
+    }
+    return HttpResponse.json({ success: true, videoId: body.videoId, ...summary });
+  }
 
   if (route === 'youtube/progress') {
     const body = await request.json().catch(() => null);
