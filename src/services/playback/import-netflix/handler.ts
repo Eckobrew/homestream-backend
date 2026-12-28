@@ -1,6 +1,7 @@
 import { log } from '@/log';
 import { HttpRequest, HttpResponse } from '@/http';
 import { withParentalControls } from '@/lib/parental-controls';
+import { requestParentalProfile } from '@/lib/parental-runtime';
 import { resolveProfileId } from '@/lib/profiles';
 import { readSession } from '@/lib/session';
 import { isRequestLocalOrTailscale } from '@/lib/network';
@@ -43,12 +44,14 @@ async function handlePOST(request: HttpRequest) {
       }
     }
 
-    const session = await readSession(request.cookies.get('homeflix_session')?.value, 'web');
-    const profileId = session && !(await isRequestLocalOrTailscale(request)).isLocalOrTailscale
-      ? session.id
-      : userId || request.cookies.get('homeflix_profile_id')?.value;
-    const effectiveProfileId = profileId || 'default';
-    const nativeProfileId = (await resolveProfileId(effectiveProfileId)) || 'default';
+    const authorizedProfile = requestParentalProfile();
+    const session = authorizedProfile ? null : await readSession(request.cookies.get('homeflix_session')?.value, 'web');
+    const effectiveProfileId = authorizedProfile?.historyUserId || authorizedProfile?.id || (
+      session && !(await isRequestLocalOrTailscale(request)).isLocalOrTailscale
+        ? session.activeProfileId || session.id
+        : userId || request.cookies.get('homeflix_profile_id')?.value
+    ) || 'default';
+    const nativeProfileId = authorizedProfile?.historyUserId || authorizedProfile?.id || (await resolveProfileId(effectiveProfileId)) || 'default';
 
     const result = await importNetflixCatalogHistory(nativeProfileId, csvText, { dryRun, continueWatchingLimit });
     return HttpResponse.json({ success: true, ...result });
