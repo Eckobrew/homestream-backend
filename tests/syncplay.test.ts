@@ -23,3 +23,19 @@ test('SyncPlay reads advance the shared position and pause holds the current pos
   now += 1_000;
   assert.equal(getSyncPlayRoom(room.code)?.positionTicks, 15_000_000);
 });
+
+test('SyncPlay caps rooms at 200 (evicting oldest) and participants per room at 32', () => {
+  const first = createSyncPlayRoom({ hostProfileId: 'h0', hostName: 'H0', itemId: 'm0', title: 'M0' });
+  for (let i = 1; i <= 200; i++) {
+    createSyncPlayRoom({ hostProfileId: `h${i}`, hostName: `H${i}`, itemId: `m${i}`, title: `M${i}` });
+  }
+  assert.equal(getSyncPlayRoom(first.code), null);
+
+  const crowded = createSyncPlayRoom({ hostProfileId: 'host-cap', hostName: 'Host', itemId: 'mc', title: 'MC' });
+  for (let i = 1; i <= 40; i++) {
+    joinSyncPlayRoom(crowded.code, `guest-${i}`, `Guest ${i}`);
+  }
+  const latest = getSyncPlayRoom(crowded.code);
+  assert.ok(latest);
+  assert.equal(latest.participants.length, 32);
+});

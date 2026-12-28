@@ -102,13 +102,13 @@ export async function parentalResource(request: HttpRequest): Promise<Response> 
       if (!/^\d+$/.test(subtitleOffset) || !Number.isSafeInteger(Number(subtitleOffset))) throw new Error('Invalid subtitle offset');
       target.searchParams.set('subtitleStartTicks', subtitleOffset);
     }
-    const isInternalStream =
-      isInternalNative ||
-      (ticket.kind === 'stream' &&
-        (target.pathname === '/api/stream/torrent' ||
-          target.pathname === '/api/subtitles' ||
-          target.pathname === '/api/mobile/v1/stream/torrent' ||
-          target.pathname === '/api/mobile/v1/subtitles'));
+    const isInternalTorrent =
+      ticket.kind === 'stream' &&
+      (target.pathname === '/api/stream/torrent' || target.pathname === '/api/mobile/v1/stream/torrent');
+    const isInternalSubtitles =
+      ticket.kind === 'stream' &&
+      (target.pathname === '/api/subtitles' || target.pathname === '/api/mobile/v1/subtitles');
+    const isInternalStream = isInternalNative || isInternalTorrent || isInternalSubtitles;
 
     if (
       !isInternalStream &&
@@ -118,25 +118,30 @@ export async function parentalResource(request: HttpRequest): Promise<Response> 
     }
 
     const headers: Record<string, string> = {};
-    const fetchTarget = isInternalStream
-      ? new URL(`${process.env.HOMESTREAM_INTERNAL_URL || `http://127.0.0.1:${process.env.PORT || '3001'}`}${target.pathname}${target.search}`)
-      : target;
     const range = request.headers.get('range');
     if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
     // The ticket has already authenticated the profile/device above. Dispatch
-    // native resources in that validated context: an anonymous loopback HTTP
-    // request loses it and can be rejected by the legacy route's auth gate.
-    const response = isInternalNative ? await withParentalProfile(profile, async () => {
+    // internal resources in that validated context: an anonymous loopback HTTP
+    // request loses it and can be rejected by legacy auth gates.
+    const response = isInternalStream ? await withParentalProfile(profile, async () => {
       const { guardKidsRequest } = await import('./parental-controls');
-      const native = await import('../services/native/stream/handler');
       const url = new URL(target);
       url.searchParams.set('userId', ticket.user);
       const internal = new HttpRequest(url, {
         method: request.method === 'HEAD' ? 'HEAD' : 'GET', headers, signal: request.signal,
       });
       await guardKidsRequest(internal, profile);
-      return native.GET(internal);
-    }, ticket.device || '') : await fetch(fetchTarget, {
+      if (isInternalNative) {
+        const native = await import('../services/native/stream/handler');
+        return native.GET(internal);
+      }
+      if (isInternalTorrent) {
+        const torrent = await import('../services/stream/torrent/handler');
+        return torrent.GET(internal);
+      }
+      const subs = await import('../services/subtitles/handler');
+      return subs.GET(internal);
+    }, ticket.device || '') : await fetch(target, {
       method: request.method === 'HEAD' ? 'HEAD' : 'GET',
       headers,
       redirect: 'error',

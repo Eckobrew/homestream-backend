@@ -1,6 +1,7 @@
 import { HttpRequest, HttpResponse } from '@/http';
 import { getMediaEngineSettings } from '@/lib/media-settings';
-import { activeProfile } from '@/lib/parental-controls';
+import { withParentalControls } from '@/lib/parental-controls';
+import { requestParentalProfile } from '@/lib/parental-runtime';
 import {
   createSyncPlayRoom,
   getSyncPlayRoom,
@@ -9,7 +10,7 @@ import {
   updateSyncPlayRoom,
 } from '@/lib/syncplay';
 
-export async function GET(request: HttpRequest) {
+async function handleGET(request: HttpRequest) {
   if (!getMediaEngineSettings().enableSyncPlay) {
     return HttpResponse.json({ error: 'SyncPlay is disabled in server settings' }, { status: 403 });
   }
@@ -24,7 +25,7 @@ export async function GET(request: HttpRequest) {
   return HttpResponse.json({ room });
 }
 
-export async function POST(request: HttpRequest) {
+async function handlePOST(request: HttpRequest) {
   if (!getMediaEngineSettings().enableSyncPlay) {
     return HttpResponse.json({ error: 'SyncPlay is disabled in server settings' }, { status: 403 });
   }
@@ -35,8 +36,8 @@ export async function POST(request: HttpRequest) {
     return HttpResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const profile = await activeProfile(request).catch(() => null);
-  const profileId = profile?.id || String(body.profileId || 'default');
+  const profile = requestParentalProfile();
+  const profileId = profile?.id || 'default';
   const profileName = profile?.name || String(body.name || 'Viewer');
   const action = String(body.action || '').trim();
 
@@ -103,3 +104,6 @@ export async function POST(request: HttpRequest) {
 
   return HttpResponse.json({ error: 'Unknown SyncPlay action' }, { status: 400 });
 }
+
+export const GET = withParentalControls(handleGET);
+export const POST = withParentalControls(handlePOST);

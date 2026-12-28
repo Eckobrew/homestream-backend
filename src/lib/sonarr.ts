@@ -112,15 +112,21 @@ export class SonarrClient {
     }
   }
 
+  async getAllSeriesStrict(): Promise<SonarrSeries[]> {
+    if (!this.isConfigured()) throw new Error('Sonarr is not configured');
+    const res = await fetch(`${this.baseUrl}/api/v3/series`, {
+      headers: this.getHeaders(),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`Sonarr returned HTTP ${res.status}`);
+    const data = await res.json();
+    if (!Array.isArray(data)) throw new Error('Invalid Sonarr series response');
+    return data;
+  }
+
   async getAllSeries(): Promise<SonarrSeries[]> {
-    if (!this.isConfigured()) return [];
     try {
-      const res = await fetch(`${this.baseUrl}/api/v3/series`, {
-        headers: this.getHeaders(),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!res.ok) return [];
-      return await res.json();
+      return await this.getAllSeriesStrict();
     } catch {
       return [];
     }

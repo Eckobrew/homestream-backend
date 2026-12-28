@@ -219,6 +219,5 @@ export async function authenticateAccount(
 export function profilesForAccount(profiles: UserProfile[], accountId: string | undefined): UserProfile[] {
   if (!accountId) return profiles;
   const primaryId = getPrimaryAccount()?.id;
-  const matched = profiles.filter((p) => p.accountId === accountId || (!p.accountId && accountId === primaryId));
-  return matched.length > 0 ? matched : profiles;
+  return profiles.filter((p) => p.accountId === accountId || (!p.accountId && accountId === primaryId));
 }

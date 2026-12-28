@@ -97,3 +97,42 @@ test('parseExportifyZip extracts multiple CSV playlists from zip archive', () =>
   assert.strictEqual(tracks1.length, 1);
   assert.strictEqual(tracks1[0].title, 'Song 1');
 });
+
+test('parseExportifyZip rejects excessive entry count and high compression ratio bombs', () => {
+  // 101 entries declared in EOCD -> must throw safety limit error
+  const eocdMany = Buffer.alloc(22);
+  eocdMany.writeUInt32LE(0x06054b50, 0);
+  eocdMany.writeUInt16LE(101, 8);
+  eocdMany.writeUInt16LE(101, 10);
+  eocdMany.writeUInt32LE(0, 12);
+  eocdMany.writeUInt32LE(0, 16);
+  assert.throws(() => parseExportifyZip(eocdMany), /safety limits|malformed/);
+
+  // Highly compressible CSV bomb (ratio >> 50x)
+  const name = Buffer.from('bomb.csv');
+  const raw = Buffer.from('Track URI,Track Name,Artist Name(s),Album Name\n' + 'spotify:track:1,Song,Artist,Album\n'.repeat(4000));
+  const deflated = zlib.deflateRawSync(raw);
+  assert.ok(raw.length / deflated.length > 50, 'fixture must exceed 50x compression ratio');
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(deflated.length, 18);
+  local.writeUInt32LE(raw.length, 22);
+  local.writeUInt16LE(name.length, 26);
+  const cd = Buffer.alloc(46);
+  cd.writeUInt32LE(0x02014b50, 0);
+  cd.writeUInt16LE(8, 10);
+  cd.writeUInt32LE(deflated.length, 20);
+  cd.writeUInt32LE(raw.length, 24);
+  cd.writeUInt16LE(name.length, 28);
+  cd.writeUInt32LE(0, 42);
+  const lPart = Buffer.concat([local, name, deflated]);
+  const cdPart = Buffer.concat([cd, name]);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdPart.length, 12);
+  eocd.writeUInt32LE(lPart.length, 16);
+  assert.throws(() => parseExportifyZip(Buffer.concat([lPart, cdPart, eocd])), /compression ratio/);
+});

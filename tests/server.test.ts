@@ -26,6 +26,28 @@ test('standalone API keeps compatibility, authorization, discovery and direct pa
     const denied = await app.inject({ url: '/api/v1/home', remoteAddress: '203.0.113.9', headers: { 'x-homestream-socket': '127.0.0.1|1' } });
     assert.equal(denied.statusCode, 401);
     assert.equal((await app.inject({ url: '/api/v1/config', method: 'POST', headers: { origin: 'https://evil.test' }, payload: {} })).statusCode, 403);
+    // Same-origin LAN requests must pass origin validation even when HOMESTREAM_EXTERNAL_URL differs.
+    const lanSameOrigin = await app.inject({
+      url: '/api/v1/recommendations',
+      method: 'POST',
+      headers: { host: '192.168.1.110:3000', origin: 'http://192.168.1.110:3000', 'content-type': 'application/json' },
+      payload: { action: 'setupDone' },
+    });
+    assert.notEqual(lanSameOrigin.statusCode, 403, 'same-origin LAN host must not fail Invalid origin');
+    assert.equal(lanSameOrigin.statusCode, 200);
+    // Cross-site origins and non-local hosts must still be blocked with 403.
+    assert.equal((await app.inject({
+      url: '/api/v1/recommendations',
+      method: 'POST',
+      headers: { host: '192.168.1.110:3000', origin: 'https://evil.test', 'content-type': 'application/json' },
+      payload: { action: 'setupDone' },
+    })).statusCode, 403);
+    assert.equal((await app.inject({
+      url: '/api/v1/recommendations',
+      method: 'POST',
+      headers: { host: 'evil.test', origin: 'https://evil.test', 'content-type': 'application/json' },
+      payload: { action: 'setupDone' },
+    })).statusCode, 403);
     const direct = await app.inject('/api/mobile/v1/discovery');
     assert.equal(direct.json().localPairing, true);
     const paired = await app.inject({ url: '/api/mobile/v1/auth/pair', method: 'POST', payload: { deviceId: 'test-device' } });

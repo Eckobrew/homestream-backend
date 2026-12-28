@@ -51,17 +51,28 @@ export interface RemoteCommand {
 }
 
 const SESSION_TTL_MS = 20_000;
+const COMMAND_TTL_MS = 20_000;
 const MAX_QUEUED_COMMANDS = 16;
 
 const sessions = new Map<string, PlaybackSession>();
 const subscribers = new Map<string, Set<(cmd: RemoteCommand) => void>>();
 const pendingCommands = new Map<string, RemoteCommand[]>();
 
+// A device can switch profiles while its previous heartbeat or SSE stream is
+// still alive. Keep all session and command state inside the profile boundary.
+const scopedDeviceKey = (profileId: string, deviceId: string) => JSON.stringify([profileId, deviceId]);
+
 function pruneExpired(now = Date.now()): void {
   for (const [id, session] of sessions) {
     if (now - session.updatedAt > SESSION_TTL_MS) {
       sessions.delete(id);
     }
+  }
+  const commandCutoff = now - COMMAND_TTL_MS;
+  for (const [deviceId, queue] of pendingCommands) {
+    const fresh = queue.filter((cmd) => cmd.createdAt >= commandCutoff);
+    if (fresh.length === 0) pendingCommands.delete(deviceId);
+    else if (fresh.length !== queue.length) pendingCommands.set(deviceId, fresh);
   }
 }
 
@@ -71,8 +82,18 @@ export function upsertPlaybackSession(
   const now = Date.now();
   pruneExpired(now);
 
+  if (!input.isStopped) {
+    for (const [key, previous] of sessions) {
+      if (previous.deviceId === input.deviceId && previous.profileId !== input.profileId) {
+        sessions.delete(key);
+        pendingCommands.delete(key);
+        subscribers.delete(key);
+      }
+    }
+  }
+
   if (input.isStopped) {
-    const existing = sessions.get(input.deviceId);
+    const existing = sessions.get(scopedDeviceKey(input.profileId, input.deviceId));
     if (input.deviceType === 'android-tv') {
       // Keep Android TV reachable as an idle target for the remote control.
       const idle: PlaybackSession = {
@@ -93,10 +114,10 @@ export function upsertPlaybackSession(
         canSkipPrev: false,
         updatedAt: now,
       };
-      sessions.set(input.deviceId, idle);
+      sessions.set(scopedDeviceKey(input.profileId, input.deviceId), idle);
       return idle;
     }
-    sessions.delete(input.deviceId);
+    sessions.delete(scopedDeviceKey(input.profileId, input.deviceId));
     return null;
   }
 
@@ -118,7 +139,7 @@ export function upsertPlaybackSession(
     canSkipPrev: input.canSkipPrev,
     updatedAt: now,
   };
-  sessions.set(session.deviceId, session);
+  sessions.set(scopedDeviceKey(session.profileId, session.deviceId), session);
   return session;
 }
 
@@ -148,9 +169,9 @@ export function listProfileSessions(profileId: string, excludeDeviceId?: string)
   return { sessions: matching, tvDevices };
 }
 
-export function getPlaybackSession(deviceId: string): PlaybackSession | undefined {
+export function getPlaybackSession(deviceId: string, profileId: string): PlaybackSession | undefined {
   pruneExpired();
-  return sessions.get(deviceId);
+  return sessions.get(scopedDeviceKey(profileId, deviceId));
 }
 
 /** Includes direct play and receivers that need no running FFmpeg process. */
@@ -163,6 +184,7 @@ export function sendRemoteCommand(
   targetDeviceId: string,
   type: RemoteCommandType,
   payload?: { positionMs?: number; deltaMs?: number },
+  profileId = '',
 ): RemoteCommand {
   const cmd: RemoteCommand = {
     id: crypto.randomUUID(),
@@ -172,7 +194,8 @@ export function sendRemoteCommand(
     createdAt: Date.now(),
   };
 
-  const listeners = subscribers.get(targetDeviceId);
+  const key = scopedDeviceKey(profileId, targetDeviceId);
+  const listeners = subscribers.get(key);
   if (listeners && listeners.size > 0) {
     for (const listener of listeners) {
       try {
@@ -184,17 +207,18 @@ export function sendRemoteCommand(
     return cmd;
   }
 
-  const queue = pendingCommands.get(targetDeviceId) || [];
+  const queue = pendingCommands.get(key) || [];
   queue.push(cmd);
   if (queue.length > MAX_QUEUED_COMMANDS) queue.shift();
-  pendingCommands.set(targetDeviceId, queue);
+  pendingCommands.set(key, queue);
   return cmd;
 }
 
-export function drainPendingCommands(deviceId: string): RemoteCommand[] {
-  const queued = pendingCommands.get(deviceId);
+export function drainPendingCommands(deviceId: string, profileId = ''): RemoteCommand[] {
+  const key = scopedDeviceKey(profileId, deviceId);
+  const queued = pendingCommands.get(key);
   if (!queued || queued.length === 0) return [];
-  pendingCommands.delete(deviceId);
+  pendingCommands.delete(key);
   const cutoff = Date.now() - 20_000;
   return queued.filter((cmd) => cmd.createdAt >= cutoff);
 }
@@ -202,19 +226,23 @@ export function drainPendingCommands(deviceId: string): RemoteCommand[] {
 export function subscribeRemoteCommands(
   deviceId: string,
   listener: (cmd: RemoteCommand) => void,
+  profileId = '',
 ): () => void {
-  let set = subscribers.get(deviceId);
+  const key = scopedDeviceKey(profileId, deviceId);
+  let set = subscribers.get(key);
   if (!set) {
     set = new Set();
-    subscribers.set(deviceId, set);
+    subscribers.set(key, set);
   }
   set.add(listener);
 
-  // Flush any commands queued right before reconnect.
-  const queued = pendingCommands.get(deviceId);
+  // Flush any fresh commands queued right before reconnect.
+  const queued = pendingCommands.get(key);
   if (queued && queued.length > 0) {
-    pendingCommands.delete(deviceId);
+    pendingCommands.delete(key);
+    const cutoff = Date.now() - COMMAND_TTL_MS;
     for (const cmd of queued) {
+      if (cmd.createdAt < cutoff) continue;
       try {
         listener(cmd);
       } catch {
@@ -224,11 +252,11 @@ export function subscribeRemoteCommands(
   }
 
   return () => {
-    const current = subscribers.get(deviceId);
+    const current = subscribers.get(key);
     if (!current) return;
     current.delete(listener);
     if (current.size === 0) {
-      subscribers.delete(deviceId);
+      subscribers.delete(key);
     }
   };
 }

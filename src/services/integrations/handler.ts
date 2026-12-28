@@ -84,7 +84,8 @@ async function post(r: HttpRequest) {
   const id = body.integration as keyof typeof fields;
   const [urlField, secretField] = fields[id];
   const c = getServerConfig();
-  const url = typeof body.url === 'string' ? body.url.trim().replace(/\/+$/, '') : (c as any)[urlField] || '';
+  const savedUrl = String((c as any)[urlField] || '').trim().replace(/\/+$/, '');
+  const url = typeof body.url === 'string' && body.url.trim() ? body.url.trim().replace(/\/+$/, '') : savedUrl;
   if (url && id !== 'tmdb' && id !== 'trakt' && id !== 'spotify') {
     try {
       const u = new URL(url);
@@ -96,8 +97,12 @@ async function post(r: HttpRequest) {
   if (body.secret !== undefined && (typeof body.secret !== 'string' || body.secret.length > 8192 || /[\r\n\0]/.test(body.secret))) {
     return HttpResponse.json({ error: 'Invalid credential' }, { status: 400 });
   }
-  const secret = body.secret || (c as any)[secretField] || '';
-  const username = typeof body.username === 'string' ? body.username : c.qbittorrentUsername || '';
+  const urlChanged = id !== 'tmdb' && id !== 'trakt' && id !== 'spotify' && Boolean(typeof body.url === 'string' && body.url.trim()) && url !== savedUrl;
+  if (body.action === 'test' && urlChanged && !body.secret && (c as any)[secretField]) {
+    return HttpResponse.json({ error: 'Re-enter the credential when testing a different server URL' }, { status: 400 });
+  }
+  const secret = body.secret || (!urlChanged ? (c as any)[secretField] || '' : '');
+  const username = typeof body.username === 'string' ? body.username : (!urlChanged ? c.qbittorrentUsername || '' : '');
   if (body.action === 'test' && !url && id !== 'tmdb' && id !== 'trakt' && id !== 'spotify') {
     return HttpResponse.json({ error: 'Enter a server URL before testing' }, { status: 400 });
   }

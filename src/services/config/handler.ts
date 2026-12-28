@@ -44,6 +44,19 @@ async function handleGET(_request: HttpRequest) {
   });
 }
 
+function validTestUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
 async function handlePOST(request: HttpRequest) {
   try {
     const body = await request.json();
@@ -81,25 +94,50 @@ async function handlePOST(request: HttpRequest) {
     }
 
     if (action === 'test-tmdb') {
-      const client = new TmdbClient(body.apiKey);
+      const client = new TmdbClient(typeof body.apiKey === 'string' && body.apiKey ? body.apiKey : undefined);
       const res = await client.testConnection();
       return HttpResponse.json(res);
     }
 
     if (action === 'test-qbittorrent') {
-      const client = new QBittorrentClient(body.url, body.username, body.password);
+      const cfg = getServerConfig();
+      const url = validTestUrl(body.url);
+      if (!url) return HttpResponse.json({ success: false, error: 'Enter a valid HTTP(S) server URL' }, { status: 400 });
+      const savedUrl = (cfg.qbittorrentUrl || '').trim().replace(/\/+$/, '');
+      if (url !== savedUrl && !body.password && cfg.qbittorrentPassword) {
+        return HttpResponse.json({ success: false, error: 'Re-enter the password when testing a different server URL' }, { status: 400 });
+      }
+      const password = body.password || (url === savedUrl ? cfg.qbittorrentPassword : '');
+      const username = typeof body.username === 'string' ? body.username : (url === savedUrl ? cfg.qbittorrentUsername : '');
+      const client = new QBittorrentClient(url, username, password);
       const res = await client.testConnection();
       return HttpResponse.json(res);
     }
 
     if (action === 'test-radarr') {
-      const client = new RadarrClient(body.url, body.apiKey);
+      const cfg = getServerConfig();
+      const url = validTestUrl(body.url);
+      if (!url) return HttpResponse.json({ success: false, error: 'Enter a valid HTTP(S) server URL' }, { status: 400 });
+      const savedUrl = (cfg.radarrUrl || '').trim().replace(/\/+$/, '');
+      if (url !== savedUrl && !body.apiKey && cfg.radarrApiKey) {
+        return HttpResponse.json({ success: false, error: 'Re-enter the API key when testing a different server URL' }, { status: 400 });
+      }
+      const apiKey = body.apiKey || (url === savedUrl ? cfg.radarrApiKey : '');
+      const client = new RadarrClient(url, apiKey);
       const res = await client.testConnection();
       return HttpResponse.json(res);
     }
 
     if (action === 'test-sonarr') {
-      const client = new SonarrClient(body.url, body.apiKey);
+      const cfg = getServerConfig();
+      const url = validTestUrl(body.url);
+      if (!url) return HttpResponse.json({ success: false, error: 'Enter a valid HTTP(S) server URL' }, { status: 400 });
+      const savedUrl = (cfg.sonarrUrl || '').trim().replace(/\/+$/, '');
+      if (url !== savedUrl && !body.apiKey && cfg.sonarrApiKey) {
+        return HttpResponse.json({ success: false, error: 'Re-enter the API key when testing a different server URL' }, { status: 400 });
+      }
+      const apiKey = body.apiKey || (url === savedUrl ? cfg.sonarrApiKey : '');
+      const client = new SonarrClient(url, apiKey);
       const res = await client.testConnection();
       return HttpResponse.json(res);
     }

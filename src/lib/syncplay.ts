@@ -22,6 +22,8 @@ export interface SyncPlayRoom {
 
 const rooms = new Map<string, SyncPlayRoom>();
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_ROOMS = 200;
+const MAX_PARTICIPANTS_PER_ROOM = 32;
 
 function positionAt(room: SyncPlayRoom, now: number): number {
   if (room.isPaused) return room.positionTicks;
@@ -47,6 +49,15 @@ export function createSyncPlayRoom(input: {
   isPaused?: boolean;
 }): SyncPlayRoom {
   cleanupStaleRooms();
+  while (rooms.size >= MAX_ROOMS) {
+    let oldestKey: string | undefined;
+    let oldestTime = Infinity;
+    for (const [k, r] of rooms.entries()) {
+      if (r.updatedAt < oldestTime) { oldestTime = r.updatedAt; oldestKey = k; }
+    }
+    if (!oldestKey) break;
+    rooms.delete(oldestKey);
+  }
   const code = crypto.randomBytes(3).toString('hex').toUpperCase();
   const nowIso = new Date().toISOString();
   const room: SyncPlayRoom = {
@@ -95,13 +106,15 @@ export function joinSyncPlayRoom(code: string, profileId: string, name: string):
   if (existing) {
     existing.lastSeenAt = nowIso;
     existing.name = name || existing.name;
-  } else {
+  } else if (room.participants.length < MAX_PARTICIPANTS_PER_ROOM) {
     room.participants.push({
       profileId,
       name: name || 'Viewer',
       joinedAt: nowIso,
       lastSeenAt: nowIso,
     });
+  } else {
+    return null;
   }
   return snapshot(room);
 }

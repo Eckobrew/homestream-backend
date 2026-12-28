@@ -348,7 +348,8 @@ export class QBittorrentClient {
   }
 
   async getTorrentFiles(hash: string): Promise<QBittorrentRawFile[]> {
-    const files = await this.request<QBittorrentRawFile[]>(`/api/v2/torrents/files?hash=${hash}`);
+    if (!/^[a-fA-F0-9]{40}$/.test(hash)) return [];
+    const files = await this.request<QBittorrentRawFile[]>(`/api/v2/torrents/files?hash=${encodeURIComponent(hash)}`);
     return Array.isArray(files) ? files : [];
   }
 
@@ -372,13 +373,14 @@ export class QBittorrentClient {
     currentSeq?: boolean,
     currentFirstLast?: boolean
   ): Promise<boolean> {
+    if (!/^[a-fA-F0-9]{40}$/.test(hash)) return false;
     try {
       let seq = currentSeq;
       let firstLast = currentFirstLast;
 
       if (seq === undefined || firstLast === undefined) {
         const torrents = await this.request<QBittorrentRawTorrent[]>(
-          `/api/v2/torrents/info?hashes=${hash}`
+          `/api/v2/torrents/info?hashes=${encodeURIComponent(hash)}`
         );
         if (torrents && torrents.length > 0) {
           seq = torrents[0].seq_dl;
@@ -394,11 +396,12 @@ export class QBittorrentClient {
       };
       if (sid) headers['Cookie'] = sid.includes('=') ? sid : `SID=${sid}`;
 
+      const body = new URLSearchParams({ hashes: hash }).toString();
       if (!seq) {
         await fetch(`${this.baseUrl}/api/v2/torrents/toggleSequentialDownload`, {
           method: 'POST',
           headers,
-          body: `hashes=${hash}`,
+          body,
         });
       }
 
@@ -406,7 +409,7 @@ export class QBittorrentClient {
         await fetch(`${this.baseUrl}/api/v2/torrents/toggleFirstLastPiecePrio`, {
           method: 'POST',
           headers,
-          body: `hashes=${hash}`,
+          body,
         });
       }
 

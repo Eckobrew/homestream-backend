@@ -1,8 +1,9 @@
 import path from 'path';
 import { isInternalTorrentSourceRequest } from '@/authenticate';
-import { peerIdentity, headers } from '@/request-context';
+import { headers } from '@/request-context';
 import { HttpRequest, HttpResponse } from '@/http';
 import { getHomeflixProfiles } from './profiles';
+import { profilesForAccount } from './accounts';
 import { registeredDevice, selectDeviceProfile, selectedTokenProfile } from './devices';
 import { readSession } from './session';
 import { isKids, KIDS_LIMITS, parentPinConfigured, requireParentPin } from './parental-store';
@@ -19,18 +20,20 @@ export async function activeProfile(request: HttpRequest): Promise<UserProfile |
   const bearer = request.headers.get('authorization')?.replace(/^Bearer /i, '') || '';
   const session = await readSession(bearer || request.cookies.get('homeflix_session')?.value, bearer ? 'mobile' : 'web');
   if (session) {
-    const candidateId =
-      (bearer ? selectedTokenProfile(bearer) : undefined) ||
-      request.nextUrl.searchParams.get('userId') ||
-      request.nextUrl.searchParams.get('profileId') ||
-      request.cookies.get('homeflix_profile_id')?.value;
+    const allowedProfiles = session.accountId && !session.admin
+      ? profilesForAccount(profiles, session.accountId)
+      : profiles;
+    const candidateId = bearer
+      ? selectedTokenProfile(bearer)
+      : session.activeProfileId;
     if (candidateId) {
-      const chosen = profiles.find(p => p.id === candidateId || p.historyUserId === candidateId);
+      const chosen = allowedProfiles.find(p => p.id === candidateId || p.historyUserId === candidateId);
       if (chosen) return chosen;
     }
-    return profiles.find(p => p.id === session.id || p.historyUserId === session.id) || profiles[0] || {
+    return allowedProfiles.find(p => p.id === session.id || p.historyUserId === session.id) || allowedProfiles[0] || {
       id: session.id,
       name: session.name,
+      ...(session.accountId ? { accountId: session.accountId } : {}),
       avatarColor: '',
       avatarBg: '',
       initials: session.name.slice(0, 2),
@@ -50,8 +53,7 @@ export async function activeProfile(request: HttpRequest): Promise<UserProfile |
     if (chosen) selectDeviceProfile(bearer, chosen.id);
     return chosen || null;
   }
-  const peer = peerIdentity();
-  if (isInternalTorrentSourceRequest(request) || (request.nextUrl.pathname.endsWith('/stream/torrent') && request.nextUrl.searchParams.get('source') === '1' && peer?.direct && ['127.0.0.1', '::1'].includes(peer.socketIp))) {
+  if (isInternalTorrentSourceRequest(request)) {
     return null;
   }
   if (kids.length) throw new ParentalDenied('Use a paired device and select a profile');
@@ -80,6 +82,16 @@ export async function guardKidsRequest(request: HttpRequest, profile: UserProfil
   const name = route(request);
   if (name === 'integrations' || name === 'music' || name.startsWith('music/') || name === 'books' || name.startsWith('books/')) {
     throw new ParentalDenied('Music, books and integration settings are unavailable in Kids mode');
+  }
+  if (
+    name === 'youtube' || name.startsWith('youtube/') ||
+    name === 'accounts' || name === 'native/library' ||
+    name === 'syncplay' || name === 'cast-bridge' || name.startsWith('cast-bridge/') ||
+    name === 'sessions' || name.startsWith('sessions/') ||
+    name === 'auto-requests' || name === 'recommender' ||
+    name === 'playback/import-netflix'
+  ) {
+    throw new ParentalDenied('This feature is unavailable in Kids mode');
   }
   if (name === 'downloads' || name === 'downloads/manager' || name.startsWith('stream/torrent')) {
     throw new ParentalDenied('Downloading torrents are unavailable in Kids mode');
@@ -192,11 +204,20 @@ export async function pinProfileRequest(request: HttpRequest, profile: UserProfi
   const headersObj = new Headers(request.headers);
   const cookies = request.cookies.getAll().filter(cookie => cookie.name !== 'homeflix_profile_id');
   headersObj.set('cookie', [...cookies.map(cookie => `${cookie.name}=${cookie.value}`), `homeflix_profile_id=${profile.id}`].join('; '));
-  let body: string | undefined;
+  let body: BodyInit | undefined;
   if (!['GET', 'HEAD'].includes(request.method)) {
-    const payload = await request.clone().json().catch(() => null);
-    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-      body = JSON.stringify({ ...payload, userId: profile.historyUserId || profile.id });
+    const contentType = (request.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const payload = await request.clone().json().catch(() => null);
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        body = JSON.stringify({ ...payload, userId: profile.historyUserId || profile.id });
+      } else {
+        const raw = await request.clone().arrayBuffer();
+        if (raw.byteLength > 0) body = raw;
+      }
+    } else {
+      const raw = await request.clone().arrayBuffer();
+      if (raw.byteLength > 0) body = raw;
     }
   }
   return new HttpRequest(url, { method: request.method, headers: headersObj, body, signal: request.signal });
@@ -216,14 +237,14 @@ export function withParentalControls<Args extends unknown[]>(handler: (...args: 
         if (profile) await guardKidsRequest(request, profile);
         if (!request.nextUrl.pathname.includes('/mobile/')) {
           const name = route(request);
-          if (parentPinConfigured() && (name === 'config' || (name === 'integrations' && request.method !== 'GET') || (name === 'profiles' && request.method !== 'GET'))) {
+          if (parentPinConfigured() && (name === 'config' || (name === 'integrations' && request.method !== 'GET') || (name === 'profiles' && request.method !== 'GET') || (name === 'accounts' && request.method !== 'GET') || (name === 'native/library' && request.method !== 'GET'))) {
             try {
               await requireParentPin((await request.clone().json().catch(() => null))?.parentPin);
             } catch (error) {
               throw new ParentalDenied(error instanceof Error ? error.message : 'Parent PIN required');
             }
           }
-          if (isKids(profile) && name === 'profiles') {
+          if (isKids(profile) && name === 'profiles' && request.method === 'GET') {
             return HttpResponse.json({ profiles: [profile], activeProfileId: profile.id, canSwitchProfile: false, isExternal: true, availableAccounts: [] });
           }
         }
@@ -254,7 +275,7 @@ export async function parentalResponse(request: HttpRequest, response: Response,
     return HttpResponse.redirect(new URL(resourceUrl(new URL(location, request.url).toString(), profile, 'stream', age), request.url), 307);
   }
   if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) return response;
-  if (name.startsWith('profiles') || name.startsWith('youtube')) return response;
+  if (name.startsWith('profiles')) return response;
   // Admin-only numeric report contains no media/artwork to wrap. Preserve download headers and its integrity hashes.
   if (name === 'recommender' && request.nextUrl.searchParams.get('export') === 'ranking-report') return response;
   if (isKids(profile) && name === 'trailer') return HttpResponse.json({ success: true, trailer: null });
@@ -273,6 +294,18 @@ export async function parentalResponse(request: HttpRequest, response: Response,
   if (name === 'playback' && data.streamUrl) {
     const age = isKids(profile) ? await permit(request.nextUrl.searchParams.get('itemId') || '', profile) : 1000;
     data.streamUrl = new URL(resourceUrl(data.streamUrl, profile, 'stream', age, boundDevice), request.url).toString();
+    if (Array.isArray(data.subtitles)) {
+      data.subtitles = data.subtitles.map((track: Record<string, unknown>) => {
+        const rawSrc = String(track?.src || '');
+        if (rawSrc.startsWith('/api/native/stream') || rawSrc.startsWith('/api/subtitles')) {
+          return { ...track, src: new URL(resourceUrl(rawSrc, profile, 'stream', age, boundDevice), request.url).toString() };
+        }
+        return track;
+      });
+    }
+    if (typeof data.trickplayUrl === 'string' && data.trickplayUrl.startsWith('/api/native/stream')) {
+      data.trickplayUrl = new URL(resourceUrl(data.trickplayUrl, profile, 'stream', age, boundDevice), request.url).toString();
+    }
     return HttpResponse.json(data, { headers: { 'Cache-Control': 'no-store' } });
   }
   if (!isKids(profile)) return HttpResponse.json(await wrapAdultArtwork(data, profile), { headers: { 'Cache-Control': 'no-store' } });

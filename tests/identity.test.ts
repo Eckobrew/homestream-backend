@@ -20,6 +20,15 @@ test('trusted proxies resolve from the right and never permit direct pairing', (
   assert.equal(resolvePeer('172.28.0.2', new Headers({ 'x-forwarded-for': 'bad' }), ['172.28.0.2']).clientIp, '');
 });
 
+test('TV server rendering preserves client identity through the private web container', () => {
+  const proxies = ['172.30.89.2', '172.30.89.4'];
+  const external = resolvePeer('172.30.89.4', new Headers({ 'x-forwarded-for': '203.0.113.8' }), proxies);
+  assert.equal(external.clientIp, '203.0.113.8');
+  assert.equal(isLocalOrTailscaleIp(external.clientIp), false);
+  assert.equal(resolvePeer('172.30.89.4', new Headers({ 'x-forwarded-for': '192.168.1.8' }), proxies).clientIp, '192.168.1.8');
+  assert.equal(resolvePeer('172.30.89.4', new Headers({ 'x-forwarded-for': '0.0.0.0' }), proxies).clientIp, '0.0.0.0');
+});
+
 test('gateway pairing assertion requires explicit opt-in, a trusted socket and one valid client hop', () => {
   const h = new Headers({ 'x-forwarded-for': '192.168.1.9', 'x-homestream-local-pairing': '1' });
   assert.equal(resolvePeer('172.28.0.2', h, ['172.28.0.2']).localPairing, undefined);

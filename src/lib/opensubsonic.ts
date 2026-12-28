@@ -7,6 +7,8 @@ import { stateDatabase } from '@/state/database';
 import { ensureMusicTables } from '@/lib/music';
 import { getHomeflixProfiles } from '@/lib/profiles';
 import { authenticateAccount, profilesForAccount } from '@/lib/accounts';
+import { isKids } from '@/lib/parental-store';
+import { allowLogin } from '@/lib/login-limit';
 import { HttpRequest, HttpResponse } from '@/http';
 
 const SUBSONIC_VERSION = '1.16.1';
@@ -229,12 +231,19 @@ async function authorizeSubsonic(
 
   const allProfiles = await getHomeflixProfiles();
   const acctProfiles = profilesForAccount(allProfiles, account.id);
+  const nonKidsProfiles = acctProfiles.filter((prof) => !isKids(prof));
+  if (acctProfiles.length > 0 && nonKidsProfiles.length === 0) {
+    return { ok: false };
+  }
   const scoped = profileHint
     ? acctProfiles.find((prof) => prof.name.toLowerCase() === profileHint.toLowerCase() || prof.id === profileHint)
     : undefined;
+  if (profileHint && (!scoped || isKids(scoped))) {
+    return { ok: false };
+  }
 
-  const profileIds = scoped ? [scoped.id] : acctProfiles.map((prof) => prof.id);
-  const profileId = scoped?.id || acctProfiles[0]?.id || '';
+  const profileIds = scoped ? [scoped.id] : nonKidsProfiles.map((prof) => prof.id);
+  const profileId = scoped?.id || nonKidsProfiles[0]?.id || '';
   return { ok: true, username: rawU, profileId, profileIds };
 }
 
@@ -262,17 +271,20 @@ function streamAudioFile(request: HttpRequest, filePath: string, maxBitRate: num
   const stat = fs.statSync(filePath);
   const ext = path.extname(filePath).toLowerCase();
   const mime = AUDIO_MIME[ext] || 'audio/mpeg';
+  const safeBitRate = Number.isFinite(maxBitRate) && maxBitRate > 0 ? Math.min(320, Math.max(32, Math.round(maxBitRate))) : 0;
+  const safeOffset = Number.isFinite(timeOffset) && timeOffset > 0 ? timeOffset : 0;
   const needsTranscode = Boolean(
     (format && format !== 'raw' && format !== ext.replace(/^\./, '')) ||
-    (maxBitRate > 0 && maxBitRate < 320 && ext !== '.mp3') ||
-    timeOffset > 0
+    (safeBitRate > 0 && safeBitRate < 320 && ext !== '.mp3') ||
+    safeOffset > 0
   );
 
   if (needsTranscode && request.method !== 'HEAD') {
     const args = ['-hide_banner', '-loglevel', 'error'];
-    if (timeOffset > 0) args.push('-ss', String(timeOffset));
-    args.push('-i', filePath, '-vn', '-c:a', 'libmp3lame', '-b:a', `${maxBitRate > 0 ? maxBitRate : 192}k`, '-f', 'mp3', 'pipe:1');
+    if (safeOffset > 0) args.push('-ss', String(safeOffset));
+    args.push('-i', filePath, '-vn', '-c:a', 'libmp3lame', '-b:a', `${safeBitRate > 0 ? safeBitRate : 192}k`, '-f', 'mp3', 'pipe:1');
     const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    proc.on('error', () => { try { proc.stdout.destroy(); } catch {} });
     request.signal.addEventListener('abort', () => {
       try { proc.kill('SIGKILL'); } catch {}
     }, { once: true });
@@ -295,8 +307,7 @@ function streamAudioFile(request: HttpRequest, filePath: string, maxBitRate: num
       const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
       if (start >= 0 && start <= end && start < stat.size) {
         const chunkLen = end - start + 1;
-        const nodeStream = fs.createReadStream(filePath, { start, end });
-        const webStream = request.method === 'HEAD' ? null : (Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>);
+        const webStream = request.method === 'HEAD' ? null : (Readable.toWeb(fs.createReadStream(filePath, { start, end })) as ReadableStream<Uint8Array>);
         return new HttpResponse(webStream, {
           status: 206,
           headers: {
@@ -311,8 +322,7 @@ function streamAudioFile(request: HttpRequest, filePath: string, maxBitRate: num
     }
   }
 
-  const nodeStream = fs.createReadStream(filePath);
-  const webStream = request.method === 'HEAD' ? null : (Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>);
+  const webStream = request.method === 'HEAD' ? null : (Readable.toWeb(fs.createReadStream(filePath)) as ReadableStream<Uint8Array>);
   return new HttpResponse(webStream, {
     status: 200,
     headers: {
@@ -345,8 +355,14 @@ export async function handleOpenSubsonicRequest(
   const format = (params.get('f') || 'xml').toLowerCase();
   const callback = params.get('callback');
 
+  if (!await allowLogin(request, { bucket: 'subsonic', countAttempt: false })) {
+    const limited = errorResponse(format, callback, 40, 'Too many authentication attempts. Try again shortly.');
+    return new HttpResponse(limited.body, { status: 429, headers: limited.headers });
+  }
+
   const auth = await authorizeSubsonic(params);
   if (!auth.ok) {
+    await allowLogin(request, { bucket: 'subsonic' });
     return errorResponse(format, callback, 40, 'Wrong username or password.');
   }
 
@@ -508,7 +524,7 @@ export async function handleOpenSubsonicRequest(
     case 'getPlaylists': {
       const playlists = (auth.profileIds.length
         ? db.prepare(`SELECT p.* FROM playlists p WHERE p.profile_id IN (${auth.profileIds.map(() => '?').join(',')}) ORDER BY p.updated_at DESC`).all(...auth.profileIds)
-        : db.prepare('SELECT * FROM playlists ORDER BY updated_at DESC').all()) as {
+        : []) as {
         id: string; profile_id: string; name: string; description: string | null; total_tracks: number; created_at: string; updated_at: string;
       }[];
       const profileNames = new Map((await getHomeflixProfiles()).map((prof) => [prof.id, prof.name]));
@@ -536,7 +552,8 @@ export async function handleOpenSubsonicRequest(
 
     case 'getPlaylist': {
       const id = params.get('id') || '';
-      const playlist = db.prepare('SELECT * FROM playlists WHERE id=?').get(id) as {
+      if (!auth.profileIds.length) return errorResponse(format, callback, 70, 'Playlist not found.');
+      const playlist = db.prepare(`SELECT * FROM playlists WHERE id=? AND profile_id IN (${auth.profileIds.map(() => '?').join(',')})`).get(id, ...auth.profileIds) as {
         id: string; name: string; description: string | null; created_at: string; updated_at: string;
       } | undefined;
       if (!playlist) return errorResponse(format, callback, 70, 'Playlist not found.');

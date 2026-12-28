@@ -11,6 +11,7 @@ import {
   getNativeWatchStats,
   getTrickplayBackfillStatus,
   identifyNativeItem,
+  aiRematchUnmatchedNativeItems,
   listNativeFilesForAdmin,
   listNativeLibraryItems,
   pruneMediaCaches,
@@ -40,12 +41,15 @@ import { isRequestLocalOrTailscale } from '@/lib/network';
 import { readSession } from '@/lib/session';
 import { getNativeSubtitleFontStatus, getNativeHardwareAcceleration } from '@/lib/native-hardware';
 import { resolveProfileId } from '@/lib/profiles';
+import { withParentalControls } from '@/lib/parental-controls';
+import { requestParentalProfile } from '@/lib/parental-runtime';
 
-export async function GET(request: HttpRequest) {
+async function handleGET(request: HttpRequest) {
   const { searchParams } = request.nextUrl;
   const view = searchParams.get('view') || 'overview';
   if (view === 'streams') return HttpResponse.json({ streams: listActiveNativeStreams(), lifecycle: getNativeTranscodeLifecycle() });
-  const rawProfileId = searchParams.get('profileId') || searchParams.get('userId') || request.cookies.get('homeflix_profile_id')?.value || undefined;
+  const pinned = requestParentalProfile();
+  const rawProfileId = pinned?.id || searchParams.get('profileId') || searchParams.get('userId') || request.cookies.get('homeflix_profile_id')?.value || undefined;
   const profileId = rawProfileId ? await resolveProfileId(rawProfileId) : undefined;
   const settings = getMediaEngineSettings();
 
@@ -106,7 +110,7 @@ async function isAdminAuthorized(request: HttpRequest): Promise<boolean> {
   return Boolean((await readSession(request.cookies.get('homeflix_session')?.value, 'web'))?.admin);
 }
 
-export async function POST(request: HttpRequest) {
+async function handlePOST(request: HttpRequest) {
   let body: Record<string, unknown>;
   try {
     body = await request.json();
@@ -243,9 +247,16 @@ export async function POST(request: HttpRequest) {
   const adminActions = new Set([
     'repairHealth', 'pruneCaches', 'introDetectionStart', 'introPreviewApprove',
     'introPreviewDismiss', 'importSkipSegments', 'backupCreate', 'backupVerify', 'backupSchedule',
+    'aiRematchUnmatched',
   ]);
   if (adminActions.has(action) && !(await isAdminAuthorized(request))) {
     return HttpResponse.json({ error: 'Administrator access required' }, { status: 403 });
+  }
+
+  if (action === 'aiRematchUnmatched') {
+    const limit = Math.min(50, Math.max(1, Number(body.limit || 10)));
+    const result = await aiRematchUnmatchedNativeItems(limit);
+    return HttpResponse.json({ success: true, ...result });
   }
 
   if (action === 'importSkipSegments') {
@@ -322,3 +333,6 @@ export async function POST(request: HttpRequest) {
 
   return HttpResponse.json({ error: 'Unknown native library action' }, { status: 400 });
 }
+
+export const GET = withParentalControls(handleGET);
+export const POST = withParentalControls(handlePOST);

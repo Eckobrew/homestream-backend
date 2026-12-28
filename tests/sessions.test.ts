@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { isLanIp, isLocalOrTailscaleIp } from '../src/lib/network';
 import {
   listProfileSessions,
+  drainPendingCommands,
   sendRemoteCommand,
   subscribeRemoteCommands,
   upsertPlaybackSession,
@@ -112,4 +113,18 @@ test('remote commands are delivered to active subscribers and queued if offline'
   });
   assert.deepEqual(reconnected, ['play']);
   unsub2();
+});
+
+test('commands and subscriptions stay scoped across immediate device profile switches', () => {
+  const oldCommands: string[] = [], newCommands: string[] = [];
+  const oldSubscription = subscribeRemoteCommands('shared-device', cmd => oldCommands.push(cmd.type), 'old-profile');
+  const newSubscription = subscribeRemoteCommands('shared-device', cmd => newCommands.push(cmd.type), 'new-profile');
+  try {
+    sendRemoteCommand('shared-device', 'pause', undefined, 'new-profile');
+    assert.deepEqual(oldCommands, []);
+    assert.deepEqual(newCommands, ['pause']);
+    sendRemoteCommand('queued-device', 'play', undefined, 'old-profile');
+    assert.deepEqual(drainPendingCommands('queued-device', 'new-profile'), []);
+    assert.equal(drainPendingCommands('queued-device', 'old-profile')[0]?.type, 'play');
+  } finally { oldSubscription(); newSubscription(); }
 });

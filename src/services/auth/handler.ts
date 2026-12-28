@@ -108,6 +108,7 @@ export async function POST(request: HttpRequest) {
       {
         id: defaultProfile?.id || account.id,
         accountId: account.id,
+        ...(defaultProfile?.id ? { activeProfileId: defaultProfile.id } : {}),
         name: account.displayName,
         admin: account.isAdmin,
       },

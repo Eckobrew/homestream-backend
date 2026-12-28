@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dataDirectory, stateDatabase } from '@/state/database';
 
@@ -24,7 +25,7 @@ const OPTIONAL_NATIVE_TABLES = ['native_media_items', 'native_media_episodes', '
 
 function backupsDir(): string {
   const dir = path.join(dataDirectory(), 'backups');
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 
@@ -56,12 +57,18 @@ export function saveBackupScheduleConfig(patch: Partial<BackupScheduleConfig>): 
 }
 
 function safeBackupPath(filename: string): string {
+  if (path.isAbsolute(filename) || filename.includes('/') || filename.includes('\\') || filename === '.' || filename === '..') {
+    throw new Error('Invalid backup filename');
+  }
   const base = path.basename(filename);
-  if (!/^[\w.-]+\.sqlite$/.test(base)) throw new Error('Invalid backup filename');
-  return path.join(backupsDir(), base);
+  if (!/^[\w.-]+\.sqlite$/.test(base) || base.startsWith('.')) throw new Error('Invalid backup filename');
+  const root = path.resolve(backupsDir());
+  const full = path.resolve(root, base);
+  if (!full.startsWith(root + path.sep)) throw new Error('Invalid backup filename');
+  return full;
 }
 
-export function verifySqliteBackup(filenameOrPath: string): {
+function verifySqliteBackupAtPath(fullPath: string): {
   ok: boolean;
   filename: string;
   sizeBytes: number;
@@ -69,7 +76,6 @@ export function verifySqliteBackup(filenameOrPath: string): {
   tableCount: number;
   missingTables: string[];
 } {
-  const fullPath = path.isAbsolute(filenameOrPath) ? filenameOrPath : safeBackupPath(filenameOrPath);
   if (!fs.existsSync(fullPath)) throw new Error('Backup file not found');
   const sizeBytes = fs.statSync(fullPath).size;
   const checkDb = new DatabaseSync(fullPath, { readOnly: true });
@@ -95,6 +101,10 @@ export function verifySqliteBackup(filenameOrPath: string): {
   }
 }
 
+export function verifySqliteBackup(filename: string): ReturnType<typeof verifySqliteBackupAtPath> {
+  return verifySqliteBackupAtPath(safeBackupPath(filename));
+}
+
 export function listSqliteBackups(): BackupEntry[] {
   const dir = backupsDir();
   return fs.readdirSync(dir)
@@ -108,8 +118,9 @@ export function listSqliteBackups(): BackupEntry[] {
 }
 
 export async function createSqliteBackup(): Promise<{ backup: BackupEntry; verification: ReturnType<typeof verifySqliteBackup> }> {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const filename = `homestream-${stamp}.sqlite`;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 23);
+  const suffix = crypto.randomBytes(2).toString('hex');
+  const filename = `homestream-${stamp}-${suffix}.sqlite`;
   const target = safeBackupPath(filename);
   const db = stateDatabase();
   const previousMask = process.umask(0o077);
@@ -119,7 +130,7 @@ export async function createSqliteBackup(): Promise<{ backup: BackupEntry; verif
     process.umask(previousMask);
   }
   try { fs.chmodSync(target, 0o600); } catch {}
-  const verification = verifySqliteBackup(target);
+  const verification = verifySqliteBackupAtPath(target);
   const cfg = getBackupScheduleConfig();
   saveBackupScheduleConfig({
     lastRunAt: new Date().toISOString(),

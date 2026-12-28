@@ -8,12 +8,14 @@ export const deviceHash = (token: string) => createHash('sha256').update(token).
 const legacyFiles = ['config.json', 'profiles.json', 'devices.json', 'parental-controls.json'];
 const connections = new Map<string, DatabaseSync>();
 let nextTransaction = 0;
+const writerPause = new Int32Array(new SharedArrayBuffer(4));
 
 /** All state writes finish synchronously, including nested callers and failed commits. */
 export function stateTransaction<T>(db: DatabaseSync, action: () => T): T {
   const nested = db.isTransaction;
   const savepoint = `state_${++nextTransaction}`;
   db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
+  const acquiredAt = performance.now();
   try {
     const result = action();
     if (result && typeof (result as { then?: unknown }).then === 'function') {
@@ -32,6 +34,32 @@ export function stateTransaction<T>(db: DatabaseSync, action: () => T): T {
       db.close();
     }
     throw error;
+  } finally {
+    if (!nested) {
+      const heldMs = performance.now() - acquiredAt;
+      if (heldMs > 250) console.warn('SQLite writer exceeded transaction budget', {
+        heldMs: Math.round(heldMs), background: process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND === '1',
+        caller: new Error().stack?.split('\n').slice(2, 5),
+      });
+      // This is the separate recommendation process, never the HTTP server. A
+      // synchronous batch must give SQLite's waiting API process a real writer-free
+      // interval before reacquiring; promise/microtask yields cannot do that here.
+      if (process.env.HOMESTREAM_RECOMMENDATION_BACKGROUND === '1') Atomics.wait(writerPause, 0, 0, 25);
+    }
+  }
+}
+
+/** Only prepared writes belong here. Bound both row count and elapsed writer time. */
+export function stateWriteBatches<T>(db: DatabaseSync, entries: readonly T[], write: (entry: T) => void): void {
+  if (db.isTransaction) throw new Error('Batched writes require an independent transaction');
+  let index = 0;
+  while (index < entries.length) {
+    stateTransaction(db, () => {
+      const deadline = performance.now() + 25;
+      let count = 0;
+      do { write(entries[index++]); count++; }
+      while (index < entries.length && count < 32 && performance.now() < deadline);
+    });
   }
 }
 
@@ -55,11 +83,16 @@ export function initializeDatabase(file: string) {
     db.exec('PRAGMA journal_mode=WAL;');
     const version = Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
     if (version !== 0 && version !== 1) { db.close(); throw new Error('Unsupported state database version'); }
-    if (version === 0) stateTransaction(db, () => db.exec(`
-      CREATE TABLE documents (kind TEXT PRIMARY KEY CHECK(kind IN ('config','profiles','parental')), value TEXT NOT NULL CHECK(json_valid(value)));
-      CREATE TABLE devices (credential_hash TEXT PRIMARY KEY, value TEXT NOT NULL CHECK(json_valid(value)));
-      CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-      PRAGMA user_version=1;`));
+    if (version === 0) stateTransaction(db, () => {
+      const lockedVersion = Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+      if (lockedVersion === 1) return;
+      if (lockedVersion !== 0) throw new Error('Unsupported state database version');
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS documents (kind TEXT PRIMARY KEY CHECK(kind IN ('config','profiles','parental')), value TEXT NOT NULL CHECK(json_valid(value)));
+        CREATE TABLE IF NOT EXISTS devices (credential_hash TEXT PRIMARY KEY, value TEXT NOT NULL CHECK(json_valid(value)));
+        CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+        PRAGMA user_version=1;`);
+    });
     fs.chmodSync(file, 0o600);
     return db;
   } catch (error) { if (db.isOpen) db.close(); throw error; }
@@ -72,9 +105,22 @@ export function stateDatabase(): DatabaseSync {
   if (!fs.existsSync(file) && fs.existsSync(path.join(directory,'.homestream-state'))) throw new Error('State database is missing; restore a backup before starting');
   if (!fs.existsSync(file) && legacyFiles.some(name => fs.existsSync(path.join(directory, name)))) throw new Error('Legacy state requires explicit import: npm run storage:import -- /path/to/data');
   const db = initializeDatabase(file);
-  if ((db.prepare('PRAGMA quick_check').get() as { quick_check: string }).quick_check !== 'ok') { db.close(); throw new Error('State database integrity check failed'); }
-  const marker = path.join(directory,'.homestream-state');
-  if (!fs.existsSync(marker)) fs.writeFileSync(marker,'1\n',{mode:0o600,flag:'wx'});
+  try {
+    if ((db.prepare('PRAGMA quick_check').get() as { quick_check: string }).quick_check !== 'ok') {
+      throw new Error('State database integrity check failed');
+    }
+    const marker = path.join(directory, '.homestream-state');
+    if (!fs.existsSync(marker)) {
+      try {
+        fs.writeFileSync(marker, '1\n', { mode: 0o600, flag: 'wx' });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      }
+    }
+  } catch (error) {
+    try { if (db.isOpen) db.close(); } catch { /* ignore close failure while unwinding */ }
+    throw error;
+  }
   connections.set(file, db);
   return db;
 }
@@ -86,18 +132,22 @@ export function writeState(kind: StateKey, value: unknown) {
   stateDatabase().prepare('INSERT INTO documents(kind,value) VALUES (?,?) ON CONFLICT(kind) DO UPDATE SET value=excluded.value').run(kind, JSON.stringify(value));
 }
 export function deleteState(kind: StateKey) { stateDatabase().prepare('DELETE FROM documents WHERE kind=?').run(kind); }
-export function closeStateDatabases() { for (const db of connections.values()) db.close(); connections.clear(); }
+export function closeStateDatabases() {
+  for (const db of connections.values()) {
+    try { if (db.isOpen) db.close(); } catch { /* ignore close failure during shutdown */ }
+  }
+  connections.clear();
+}
 export function readDevices<T>(): Record<string, T> {
   return Object.fromEntries((stateDatabase().prepare('SELECT credential_hash,value FROM devices').all() as { credential_hash: string; value: string }[]).map(row => [row.credential_hash, JSON.parse(row.value)]));
 }
 export function writeDevices(devices: Record<string, unknown>) {
-  const db = stateDatabase(); db.exec('BEGIN IMMEDIATE');
-  try {
+  const db = stateDatabase();
+  stateTransaction(db, () => {
     db.exec('DELETE FROM devices');
     const insert = db.prepare('INSERT INTO devices(credential_hash,value) VALUES (?,?)');
     for (const [hash, value] of Object.entries(devices)) insert.run(hash, JSON.stringify(value));
-    db.exec('COMMIT');
-  } catch (error) { db.exec('ROLLBACK'); throw error; }
+  });
 }
 function object(value: unknown): value is Record<string, unknown> { return Boolean(value && typeof value === 'object' && !Array.isArray(value)); }
 export function validateLegacyState(config: unknown, profiles: unknown, devices: unknown, parental: unknown) {
@@ -145,5 +195,10 @@ export function importLegacyState(directory: string): { imported: boolean; backu
     // Exclusive link prevents concurrent imports from replacing a completed database.
     fs.linkSync(temporary, file);
     return { imported: true, backup };
-  } finally { db?.close(); if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
+  } finally {
+    try { if (db?.isOpen) db.close(); } catch { /* ignore close failure during cleanup */ }
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { if (fs.existsSync(temporary + suffix)) fs.unlinkSync(temporary + suffix); } catch { /* ignore temp unlink error */ }
+    }
+  }
 }

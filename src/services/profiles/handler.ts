@@ -9,7 +9,10 @@ import {
 } from '@/lib/profiles';
 import { getPrimaryAccount, profilesForAccount } from '@/lib/accounts';
 import { isRequestLocalOrTailscale } from '@/lib/network';
-import { readSession } from '@/lib/session';
+import { createSession, readSession } from '@/lib/session';
+import { secureSessionCookie } from '@/lib/request-origin';
+import { requestParentalProfile } from '@/lib/parental-runtime';
+import { isKids, KIDS_LIMITS, requireParentPin } from '@/lib/parental-store';
 
 export const revalidate = 0;
 
@@ -43,7 +46,14 @@ async function handleGET(request: HttpRequest) {
       : [];
 
     let activeProfileId = '';
-    if (cookieProfileId && scopedProfiles.some((p) => p.id === cookieProfileId)) {
+    if (sessionUser) {
+      const signedCandidate = sessionUser.activeProfileId || sessionUser.id;
+      if (signedCandidate && scopedProfiles.some((p) => p.id === signedCandidate)) {
+        activeProfileId = signedCandidate;
+      } else if (scopedProfiles.length > 0) {
+        activeProfileId = scopedProfiles[0].id;
+      }
+    } else if (cookieProfileId && scopedProfiles.some((p) => p.id === cookieProfileId)) {
       activeProfileId = cookieProfileId;
     } else if (scopedProfiles.length > 0) {
       activeProfileId = scopedProfiles[0].id;
@@ -91,6 +101,9 @@ async function handlePOST(request: HttpRequest) {
         : sessionUser?.accountId || getPrimaryAccount()?.id;
 
     if (action === 'import') {
+      if (!netCheck.isLocalOrTailscale && !sessionUser?.admin) {
+        return HttpResponse.json({ error: 'Administrator access required' }, { status: 403 });
+      }
       const ids = Array.isArray(userIds) ? userIds : userId ? [userId] : [];
       const available = await getAvailableAccountsAsProfiles();
       for (const acct of available.filter(a => ids.length === 0 || ids.includes(a.id))) {
@@ -118,6 +131,9 @@ async function handlePOST(request: HttpRequest) {
     }
 
     if (action === 'create') {
+      if (!netCheck.isLocalOrTailscale && !sessionUser?.admin) {
+        return HttpResponse.json({ error: 'Administrator access required' }, { status: 403 });
+      }
       if (!name || typeof name !== 'string' || !name.trim()) {
         return HttpResponse.json({ error: 'Profile name is required' }, { status: 400 });
       }
@@ -147,6 +163,9 @@ async function handlePOST(request: HttpRequest) {
     }
 
     if (action === 'delete') {
+      if (!netCheck.isLocalOrTailscale && !sessionUser?.admin) {
+        return HttpResponse.json({ error: 'Administrator access required' }, { status: 403 });
+      }
       if (!profileId) {
         return HttpResponse.json({ error: 'profileId is required to delete' }, { status: 400 });
       }
@@ -187,14 +206,54 @@ async function handlePOST(request: HttpRequest) {
       return HttpResponse.json({ error: 'Valid profileId is required' }, { status: 400 });
     }
 
+    const allProfiles = await getHomeflixProfiles();
+    const target = allProfiles.find((p) => p.id === targetProfileId);
+    if (!target) {
+      return HttpResponse.json({ error: 'Profile not found' }, { status: 404 });
+    }
+    const scopedForSelect = sessionUser?.accountId && !sessionUser.admin
+      ? profilesForAccount(allProfiles, sessionUser.accountId)
+      : allProfiles;
+    if (sessionUser && !sessionUser.admin && !scopedForSelect.some((p) => p.id === target.id)) {
+      return HttpResponse.json({ error: 'Profile belongs to another account' }, { status: 403 });
+    }
+    const current = requestParentalProfile();
+    if (isKids(current) && (!isKids(target) || KIDS_LIMITS[target.kidsRating] > KIDS_LIMITS[current.kidsRating])) {
+      try {
+        await requireParentPin(body?.parentPin);
+      } catch (error) {
+        return HttpResponse.json({ error: error instanceof Error ? error.message : 'Parent PIN required', pinRequired: true }, { status: 403 });
+      }
+    }
+
     const response = HttpResponse.json({
       success: true,
-      activeProfileId: targetProfileId,
+      activeProfileId: target.id,
     });
+
+    if (sessionUser) {
+      const updatedSession = await createSession(
+        {
+          id: sessionUser.id,
+          name: sessionUser.name,
+          admin: sessionUser.admin,
+          ...(sessionUser.accountId ? { accountId: sessionUser.accountId } : {}),
+          activeProfileId: target.id,
+        },
+        'web'
+      );
+      response.cookies.set('homeflix_session', updatedSession, {
+        httpOnly: true,
+        secure: secureSessionCookie(request),
+        sameSite: 'lax',
+        path: '/',
+        maxAge: 30 * 24 * 60 * 60,
+      });
+    }
 
     response.cookies.set({
       name: 'homeflix_profile_id',
-      value: targetProfileId,
+      value: target.id,
       path: '/',
       maxAge: 31536000,
       sameSite: 'lax',

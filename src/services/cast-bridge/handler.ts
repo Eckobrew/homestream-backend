@@ -1,5 +1,6 @@
 import { HttpRequest, HttpResponse } from '@/http';
 import { isRequestOnLan } from '@/lib/network';
+import { withParentalControls } from '@/lib/parental-controls';
 import {
   parseConfiguredCastDevices,
   sharedCastBridge,
@@ -15,7 +16,7 @@ function subpath(request: HttpRequest): string {
   return '';
 }
 
-export async function GET(request: HttpRequest): Promise<Response> {
+async function handleGET(request: HttpRequest): Promise<Response> {
   const onLan = await isRequestOnLan(request);
   if (!onLan) {
     return HttpResponse.json({ localNetwork: false, devices: [], status: { connected: false } }, { status: 403 });
@@ -38,7 +39,7 @@ export async function GET(request: HttpRequest): Promise<Response> {
   return HttpResponse.json({ error: 'Not found' }, { status: 404 });
 }
 
-export async function POST(request: HttpRequest): Promise<Response> {
+async function handlePOST(request: HttpRequest): Promise<Response> {
   const onLan = await isRequestOnLan(request);
   if (!onLan) {
     return HttpResponse.json({ error: 'Cast bridge requires local network' }, { status: 403 });
@@ -49,11 +50,15 @@ export async function POST(request: HttpRequest): Promise<Response> {
 
   if (sub === 'load') {
     const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
-    const contentUrl = typeof body.contentUrl === 'string' ? body.contentUrl.trim() : '';
+    const contentUrl = typeof body.contentUrl === 'string' && body.contentUrl.trim()
+      ? body.contentUrl.trim()
+      : typeof body.mediaUrl === 'string' ? body.mediaUrl.trim() : '';
     const contentType = typeof body.contentType === 'string' ? body.contentType.trim() : 'application/x-mpegURL';
     const title = typeof body.title === 'string' ? body.title.trim() : 'HomeStream';
     const artworkUrl = typeof body.artworkUrl === 'string' ? body.artworkUrl.trim() : undefined;
-    const currentTime = typeof body.currentTime === 'number' ? body.currentTime : 0;
+    const currentTime = typeof body.currentTime === 'number'
+      ? body.currentTime
+      : typeof body.startPositionSeconds === 'number' ? body.startPositionSeconds : 0;
 
     if (!deviceId || !contentUrl) {
       return HttpResponse.json({ error: 'deviceId and contentUrl are required' }, { status: 400 });
@@ -108,3 +113,6 @@ export async function POST(request: HttpRequest): Promise<Response> {
 
   return HttpResponse.json({ error: 'Not found' }, { status: 404 });
 }
+
+export const GET = withParentalControls(handleGET);
+export const POST = withParentalControls(handlePOST);

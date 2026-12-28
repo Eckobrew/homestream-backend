@@ -148,8 +148,11 @@ export function decodeCastMessage(buf: Buffer): CastMessage {
   return { protocolVersion, sourceId, destinationId, namespace, payloadType, payloadUtf8 };
 }
 
+const MAX_CAST_FRAME_BYTES = 1024 * 1024;
+
 export class CastBridgeClient {
   private socket: tls.TLSSocket | null = null;
+  private connectionGen = 0;
   private buffer = Buffer.alloc(0);
   private reqId = 1;
   private senderId = `sender-${crypto.randomBytes(4).toString('hex')}`;
@@ -164,6 +167,7 @@ export class CastBridgeClient {
 
   async connect(device: CastBridgeDevice): Promise<void> {
     this.disconnect();
+    const gen = ++this.connectionGen;
     this.device = device;
     this.transportId = '';
     this.sessionId = '';
@@ -171,22 +175,40 @@ export class CastBridgeClient {
     this.buffer = Buffer.alloc(0);
 
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
       const sock = tls.connect(
         { host: device.host, port: device.port, rejectUnauthorized: false },
-        () => resolve()
+        () => {
+          sock.setTimeout(0);
+          settled = true;
+          resolve();
+        }
       );
       sock.setTimeout(8000, () => {
         sock.destroy(new Error('Chromecast connection timed out'));
       });
-      sock.once('error', reject);
-      sock.on('data', (chunk) => this.onData(chunk));
+      sock.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+          return;
+        }
+        if (this.connectionGen === gen && this.socket === sock) {
+          this.cleanupTimers();
+          this.status = { connected: false };
+        }
+      });
+      sock.on('data', (chunk) => {
+        if (this.connectionGen === gen && this.socket === sock) this.onData(chunk);
+      });
       sock.on('close', () => {
-        if (this.socket !== sock) return;
+        if (this.connectionGen !== gen || this.socket !== sock) return;
         this.cleanupTimers();
         this.status = { connected: false };
       });
       this.socket = sock;
     });
+    if (this.connectionGen !== gen) return;
 
     this.sendRaw('receiver-0', NS_CONNECTION, { type: 'CONNECT' });
     this.status = { connected: true, deviceId: device.id, deviceName: device.name, playerState: 'IDLE' };
@@ -311,6 +333,7 @@ export class CastBridgeClient {
   }
 
   disconnect(): void {
+    this.connectionGen++;
     this.cleanupTimers();
     for (const resolve of this.pending.values()) {
       resolve({});
@@ -372,6 +395,10 @@ export class CastBridgeClient {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     while (this.buffer.length >= 4) {
       const len = this.buffer.readUInt32BE(0);
+      if (len === 0 || len > MAX_CAST_FRAME_BYTES) {
+        this.disconnect();
+        return;
+      }
       if (this.buffer.length < 4 + len) break;
       const frame = this.buffer.subarray(4, 4 + len);
       this.buffer = this.buffer.subarray(4 + len);

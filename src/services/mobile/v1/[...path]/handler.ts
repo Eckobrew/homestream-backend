@@ -11,7 +11,7 @@ import { validateApiRequest } from '@/api-schema';
 import { log } from '@/log';
 import { peerIdentity } from '@/request-context';
 import { activeProfile, pinProfileRequest, guardKidsRequest, parentalResponse, ParentalDenied } from '@/lib/parental-controls';
-import { withParentalProfile } from '@/lib/parental-runtime';
+import { withParentalProfile, requestParentalProfile } from '@/lib/parental-runtime';
 import { parentalResource } from '@/lib/parental-resource';
 import { denyPasswordlessAdultLogin, isKids, KIDS_LIMITS, kidsPolicyRevision, parentPinConfigured, requireParentPin } from '@/lib/parental-store';
 import { selectDeviceProfile, isValidDeviceToken, isLocallyPairedDeviceToken, registerDevice } from '@/lib/devices';
@@ -182,9 +182,9 @@ async function dispatchContent(request: HttpRequest, context: Context) {
   const route = params.path.join('/');
   const get = request.method === 'GET';
   const session = await readSession(request.headers.get('authorization')?.replace(/^Bearer /i, ''), 'mobile');
+  const pinnedProfile = requestParentalProfile();
   if (session) {
-    const activeProf = await activeProfile(request);
-    const effectiveUserId = activeProf?.id || request.nextUrl.searchParams.get('userId') || session.id;
+    const effectiveUserId = pinnedProfile?.id || session.id;
     const url = request.nextUrl.clone();
     url.searchParams.set('userId', effectiveUserId);
     const headers = new Headers(request.headers);
@@ -193,7 +193,7 @@ async function dispatchContent(request: HttpRequest, context: Context) {
     if (!get && request.method !== 'HEAD' && request.body) {
       const payload = await request.json().catch(() => null);
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return HttpResponse.json({ error: 'JSON object required' }, { status: 400 });
-      body = JSON.stringify({ ...payload, userId: payload.userId || effectiveUserId });
+      body = JSON.stringify({ ...payload, userId: effectiveUserId });
     }
     request = new HttpRequest(url, { method: request.method, headers, body, signal: request.signal });
   }
@@ -241,7 +241,7 @@ async function dispatchContent(request: HttpRequest, context: Context) {
   }
 
   if (get && route === 'continue-watching') {
-    const profileId = (await resolveProfileId(session?.id || request.nextUrl.searchParams.get('userId') || 'default')) || 'default';
+    const profileId = (await resolveProfileId(pinnedProfile?.id || session?.id || request.nextUrl.searchParams.get('userId') || 'default')) || 'default';
     return HttpResponse.json({ items: [...getNativeResumeItems(profileId, 15), ...await getStreamResumeItems(profileId, 25, false)] });
   }
 
@@ -270,8 +270,15 @@ async function dispatchContent(request: HttpRequest, context: Context) {
 
   if (!get && route === 'profiles/select') {
     const body = await request.json().catch(() => null);
-    const target = (await getHomeflixProfiles()).find(p => p.id === body?.profileId);
+    const allProfiles = await getHomeflixProfiles();
+    const target = allProfiles.find(p => p.id === body?.profileId);
     if (!target) return HttpResponse.json({ error: 'Profile not found' }, { status: 404 });
+    if (session && !session.admin && session.accountId) {
+      const allowed = profilesForAccount(allProfiles, session.accountId);
+      if (!allowed.some(p => p.id === target.id)) {
+        return HttpResponse.json({ error: 'Profile belongs to another account' }, { status: 403 });
+      }
+    }
     const current = await activeProfile(request);
     if (isKids(current) && (!isKids(target) || KIDS_LIMITS[target.kidsRating] > KIDS_LIMITS[current.kidsRating])) {
       try {
@@ -311,7 +318,7 @@ async function dispatchContent(request: HttpRequest, context: Context) {
     if (!body || typeof body.itemId !== 'string' || !body.itemId || typeof body.played !== 'boolean') {
       return HttpResponse.json({ error: 'itemId and played required' }, { status: 400 });
     }
-    const uid = (await resolveProfileId(session?.id || body.userId || 'default')) || 'default';
+    const uid = (await resolveProfileId(pinnedProfile?.id || session?.id || body.userId || 'default')) || 'default';
     recordNativeWatchProgress(uid, body.itemId, 0, 0, body.played);
     return HttpResponse.json({ success: true });
   }
@@ -320,7 +327,7 @@ async function dispatchContent(request: HttpRequest, context: Context) {
     const itemId = request.nextUrl.searchParams.get('itemId');
     if (!itemId) return HttpResponse.json({ error: 'itemId required' }, { status: 400 });
     if (itemId.startsWith('nat-')) {
-      const profileId = session?.id || request.nextUrl.searchParams.get('userId') || 'default';
+      const profileId = pinnedProfile?.id || session?.id || request.nextUrl.searchParams.get('userId') || 'default';
       return HttpResponse.json({ items: getNativeEpisodeQueue(itemId, (await resolveProfileId(profileId)) || 'default') });
     }
 
@@ -367,7 +374,7 @@ async function dispatchContent(request: HttpRequest, context: Context) {
 
   if (get && params.path.length === 3 && params.path[0] === 'media' && params.path[2] === 'collection') {
     const id = params.path[1];
-    const uid = (await resolveProfileId(session?.id || request.nextUrl.searchParams.get('userId') || 'default')) || 'default';
+    const uid = (await resolveProfileId(pinnedProfile?.id || session?.id || request.nextUrl.searchParams.get('userId') || 'default')) || 'default';
     let tmdbId =
       request.nextUrl.searchParams.get('tmdbId')?.trim() ||
       /^tmdb-(?:movie-)?(\d+)$/.exec(id)?.[1] ||
